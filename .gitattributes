@@ -1,1 +1,7 @@
 patches/*.patch whitespace=-space-before-tab
+
+# SQL migrations are hashed byte-for-byte (SHA-256) and compared with fixed
+# and journaled hashes at startup (packages/db/src/client.ts) and on plugin
+# activation (server/src/services/plugin-database.ts). Keep them LF in every
+# checkout so core.autocrlf=true (Windows) cannot change those hashes.
+*.sql text eol=lf

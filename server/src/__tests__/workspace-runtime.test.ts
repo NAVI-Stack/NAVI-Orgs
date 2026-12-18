@@ -727,7 +727,7 @@ describe("ensureServerWorkspaceLinksCurrent", () => {
       JSON.stringify({ name: "@paperclipai/db" }),
       "utf8",
     );
-    await fs.symlink(stalePackageDir, path.join(serverNodeModulesScopeDir, "db"));
+    await fs.symlink(stalePackageDir, path.join(serverNodeModulesScopeDir, "db"), process.platform === "win32" ? "junction" : "dir");
 
     await ensureServerWorkspaceLinksCurrent(path.join(repoRoot, "server"));
     expect(await fs.realpath(path.join(serverNodeModulesScopeDir, "db"))).toBe(await fs.realpath(expectedPackageDir));
@@ -758,7 +758,8 @@ describe("ensureServerWorkspaceLinksCurrent", () => {
       JSON.stringify({ name: "@paperclipai/db" }),
       "utf8",
     );
-    await fs.symlink(expectedPackageDir, path.join(serverNodeModulesScopeDir, "db"));
+    await fs.symlink(expectedPackageDir, path.join(serverNodeModulesScopeDir, "db"), process.platform === "win32" ? "junction" : "dir");
+    if (process.platform === "win32") expect((await fs.lstat(path.join(serverNodeModulesScopeDir, "db"))).isSymbolicLink()).toBe(true);
 
     await ensureServerWorkspaceLinksCurrent(path.join(repoRoot, "server"));
   });
@@ -796,7 +797,7 @@ describe("ensureServerWorkspaceLinksCurrent", () => {
       JSON.stringify({ name: "@paperclipai/db" }),
       "utf8",
     );
-    await fs.symlink(stalePackageDir, path.join(serverNodeModulesScopeDir, "db"));
+    await fs.symlink(stalePackageDir, path.join(serverNodeModulesScopeDir, "db"), process.platform === "win32" ? "junction" : "dir");
 
     await ensureServerWorkspaceLinksCurrent(path.join(repoRoot, "server"));
     expect(await fs.realpath(path.join(serverNodeModulesScopeDir, "db"))).toBe(await fs.realpath(stalePackageDir));

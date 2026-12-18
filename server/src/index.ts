@@ -120,7 +120,7 @@ import { acknowledgeNativeStartupCleanup } from "./services/native-runtime/nativ
 import { NATIVE_STARTUP_TIMEOUT_CANCELLATION_REASON } from "./services/native-runtime/native-startup-requeue.js";
 import { executionControlSchedule, registerExecutionControlWork } from "./services/execution-control-work.js";
 import { connectionIntentDeliveryService } from "./services/connection-intent-delivery.js";
-import { existsSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import type { Server, RequestListener } from "node:http";
 import { createPaperclipHttpServer } from "./http/server.js";
 import { resolve } from "node:path";
@@ -148,6 +148,8 @@ import {
   closeCheckpointDb,
   closeFileStorageDb,
   closeDedicatedDbConnections,
+  isLoopbackPortListening,
+  removeStalePostmasterPid,
 } from "@paperclipai/db";
 import detectPort from "detect-port";
 import { createApp } from "./app.js";
@@ -654,7 +656,16 @@ async function startServerWithDatabaseTeardown(
       }
     };
   
-    const runningPid = getRunningPid();
+    let runningPid = getRunningPid();
+    if (runningPid) {
+      // On Windows a pid can outlive its postgres (the id is reused or the file is left
+      // behind). A recorded pid that serves nothing on its port is a stale file.
+      const ownerPort = embeddedPostgresOwnerPort(readFileSync(postmasterPidFile, "utf8"), dataDir, runningPid);
+      if (!(await isLoopbackPortListening(ownerPort))) {
+        logger.warn(`Ignoring stale embedded PostgreSQL pid file (pid=${runningPid} is not serving port ${ownerPort})`);
+        runningPid = null;
+      }
+    }
     if (runningPid) {
       port = embeddedPostgresOwnerPort(readFileSync(postmasterPidFile, "utf8"), dataDir, runningPid);
       const actualDataDir = await getPostgresDataDirectory(`postgres://paperclip:paperclip@127.0.0.1:${port}/postgres`);
@@ -711,7 +722,7 @@ async function startServerWithDatabaseTeardown(
 
         if (existsSync(postmasterPidFile)) {
           logger.warn("Removing stale embedded PostgreSQL lock file");
-          rmSync(postmasterPidFile, { force: true });
+          await removeStalePostmasterPid(postmasterPidFile);
         }
         try {
           await embeddedPostgres.start();
@@ -726,12 +737,12 @@ async function startServerWithDatabaseTeardown(
         embeddedPostgresSupervisor = createEmbeddedPostgresSupervisor({
           initialInstance: embeddedPostgres,
           createInstance: createEmbeddedPostgres,
-          beforeRestart: () => {
+          beforeRestart: async () => {
             const runningPostgresPid = getRunningPid();
             if (runningPostgresPid) {
               throw new Error(`Refusing embedded PostgreSQL recovery because the data directory reports a live process (pid=${runningPostgresPid})`);
             }
-            if (existsSync(postmasterPidFile)) rmSync(postmasterPidFile, { force: true });
+            await removeStalePostmasterPid(postmasterPidFile);
           },
           onUnexpectedExit: (code, signal) => logger.error(
             { code, signal, recentLogs: logBuffer.getRecentLogs() },

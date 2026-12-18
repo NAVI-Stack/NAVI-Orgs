@@ -66,6 +66,13 @@ test("linkSdkInto creates the plugin-sdk symlink and is idempotent", () => {
   assert.equal(linkSdkInto(pkg), false);
 });
 
+test("linkSdkInto creates a Windows junction and is idempotent", { skip: process.platform !== "win32" }, () => {
+  const pkg = makePackage(join(workDir, "junction-link"));
+  assert.equal(linkSdkInto(pkg), true);
+  const link = join(pkg, "node_modules", "@paperclipai", "plugin-sdk");
+  assert.ok(lstatSync(link).isSymbolicLink());
+  assert.equal(linkSdkInto(pkg), false);
+});
 test("linkSdkInto leaves a real (non-symlink) install in place", () => {
   const pkg = makePackage(join(workDir, "real-install"));
   const scopeDir = join(pkg, "node_modules", "@paperclipai");
@@ -77,7 +84,7 @@ test("linkSdkInto leaves a real (non-symlink) install in place", () => {
   assert.ok(!lstatSync(join(scopeDir, "plugin-sdk")).isSymbolicLink());
 });
 
-test("linkSdkInto replaces a symlink that points somewhere else", () => {
+test("linkSdkInto replaces a symlink that points somewhere else", { skip: process.platform === "win32" }, () => {
   const pkg = makePackage(join(workDir, "stale-link"));
   const scopeDir = join(pkg, "node_modules", "@paperclipai");
   mkdirSync(scopeDir, { recursive: true });

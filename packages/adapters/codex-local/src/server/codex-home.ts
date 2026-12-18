@@ -295,6 +295,27 @@ async function ensureCopiedFile(target: string, source: string): Promise<void> {
   await fs.copyFile(source, target);
 }
 
+// Windows without symlink privilege (or a filesystem without symlinks) cannot
+// link the shared file. `ensureSymlink` has already unlinked any regular file,
+// so the copy below is fresh.
+async function ensureSymlinkOrCopy(
+  target: string,
+  source: string,
+  onLog: AdapterExecutionContext["onLog"],
+): Promise<void> {
+  try {
+    await ensureSymlink(target, source);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code !== "EPERM" && code !== "EACCES" && code !== "ENOTSUP") throw error;
+    await ensureCopiedFile(target, source);
+    await onLog(
+      "stdout",
+      `[paperclip] Copied "auth.json" into Codex home (symlinks are unavailable on this system).\n`,
+    );
+  }
+}
+
 function tomlString(value: string): string {
   return JSON.stringify(value);
 }
@@ -781,7 +802,7 @@ export async function seedManagedCodexHome(
       if (name === "auth.json" && (keepPromotedAuth || credentialStoreEntry)) continue;
       const source = path.join(sourceHome, name);
       if (!(await pathExists(source))) continue;
-      await ensureSymlink(path.join(targetHome, name), source);
+      await ensureSymlinkOrCopy(path.join(targetHome, name), source, onLog);
     }
 
     for (const name of COPIED_SHARED_FILES) {

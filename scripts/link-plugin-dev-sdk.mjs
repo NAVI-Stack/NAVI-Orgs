@@ -78,8 +78,10 @@ export function linkSdkInto(packageDir) {
   try {
     const stat = lstatSync(linkTarget);
     if (stat.isSymbolicLink()) {
-      if (readlinkSync(linkTarget) === relativeSdkDir) {
-        // Already linked to the in-repo SDK; nothing to do.
+      const existing = readlinkSync(linkTarget);
+      if (existing === relativeSdkDir || resolve(scopeDir, existing) === resolve(sdkDir)) {
+        // Already linked to the in-repo SDK (relative symlink, or a Windows
+        // junction that reads back as an absolute path); nothing to do.
         return false;
       }
       rmSync(linkTarget, { force: true });
@@ -93,6 +95,13 @@ export function linkSdkInto(packageDir) {
     if (error?.code !== "ENOENT") throw error;
   }
 
-  symlinkSync(relativeSdkDir, linkTarget, "dir");
+  try {
+    symlinkSync(relativeSdkDir, linkTarget, "dir");
+  } catch (error) {
+    // Windows without symlink privilege: a junction needs no privilege but
+    // requires an absolute target.
+    if (process.platform !== "win32" || !["EPERM", "EACCES", "ENOTSUP"].includes(error?.code)) throw error;
+    symlinkSync(sdkDir, linkTarget, "junction");
+  }
   return true;
 }

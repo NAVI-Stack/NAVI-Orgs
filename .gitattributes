@@ -1,4 +1,5 @@
 patches/*.patch whitespace=-space-before-tab
+*.sh text eol=lf
 
 # SQL migrations are hashed byte-for-byte (SHA-256) and compared with fixed
 # and journaled hashes at startup (packages/db/src/client.ts) and on plugin

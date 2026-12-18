@@ -58,6 +58,7 @@ import type { DistributionPlugin } from "./distribution-plugin-catalog.js";
 import { resolveBundledCatalogRoot } from "./bundled-plugins.js";
 import { managedPluginWorkerEnvGrant } from "./managed-plugin-worker-env.js";
 import { createWorkScheduler } from "./work-scheduler.js";
+import { npmInvocation } from "./npm-invocation.js";
 
 const execFileAsync = promisify(execFile);
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -1345,9 +1346,10 @@ export function pluginLoader(
         // Use execFile (not exec) to avoid shell injection from package name/version.
         // --ignore-scripts prevents preinstall/install/postinstall hooks from
         // executing arbitrary code on the host before manifest validation.
+        const npm = await npmInvocation(["install", spec, "--prefix", targetInstallDir, "--save", "--ignore-scripts"]);
         await execFileAsync(
-          "npm",
-          ["install", spec, "--prefix", targetInstallDir, "--save", "--ignore-scripts"],
+          npm.command,
+          npm.args,
           { timeout: 120_000 }, // 2 minute timeout for npm install
         );
       } catch (err) {
@@ -1992,9 +1994,10 @@ export function pluginLoader(
       const packageJsonPath = path.join(localPluginDir, "package.json");
       if (existsSync(packageJsonPath)) {
         try {
+          const npm = await npmInvocation(["uninstall", plugin.packageName, "--prefix", localPluginDir, "--ignore-scripts"]);
           await execFileAsync(
-            "npm",
-            ["uninstall", plugin.packageName, "--prefix", localPluginDir, "--ignore-scripts"],
+            npm.command,
+            npm.args,
             { timeout: 120_000 },
           );
         } catch (err) {

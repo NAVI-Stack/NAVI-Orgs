@@ -1,4 +1,5 @@
 import { withoutServerEnvironmentMarker } from "@paperclipai/adapter-utils/remote-command-environment";
+import { withWindowsGitBashPath } from "@paperclipai/adapter-utils/server-utils";
 import { logger } from "../middleware/logger.js";
 import { formatCommandForDisplay } from "./workspace-command-display.js";
 import { notifyStatusCardIssueChange } from "./status-card-notifications.js";
@@ -710,7 +711,7 @@ export async function ensureServerWorkspaceLinksCurrent(
     const linkPath = path.join(workspaceRoot, "server", "node_modules", ...mismatch.packageName.split("/"));
     await fs.mkdir(path.dirname(linkPath), { recursive: true });
     await fs.rm(linkPath, { recursive: true, force: true });
-    await fs.symlink(mismatch.expectedPath, linkPath);
+    await fs.symlink(mismatch.expectedPath, linkPath, process.platform === "win32" ? "junction" : "dir");
   }
 
   const remainingMismatches = findServerWorkspaceLinkMismatches(workspaceRoot);
@@ -910,7 +911,7 @@ async function executeProcess(input: {
     const child = spawn(input.command, input.args, {
       cwd: input.cwd,
       stdio: ["ignore", "pipe", "pipe"],
-      env: input.env ?? process.env,
+      env: withWindowsGitBashPath(input.env ?? process.env),
       detached: input.timeoutMs !== undefined && process.platform !== "win32",
     });
     const stdout = createProcessOutputCapture(input.maxStdoutBytes ?? DEFAULT_EXECUTE_PROCESS_OUTPUT_BYTES);
@@ -6869,7 +6870,7 @@ async function spawnLocalRuntimeService(input: StartLocalRuntimeServiceInput): P
   try {
     child = spawn(shell, ["-lc", command], {
       cwd: serviceCwd,
-      env,
+      env: withWindowsGitBashPath(env),
       detached: process.platform !== "win32",
       // The service receives duplicate append-only file descriptors. Closing
       // Paperclip (or this parent handle below) cannot strand a request logger

@@ -3,7 +3,7 @@ import type { ExecutionContinuationEnvelope } from "@paperclipai/shared";
 import { assertHostProcessAllowed } from "./host-process-policy.js";
 import { spawn, type ChildProcess } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { constants as fsConstants, promises as fs, type Dirent } from "node:fs";
+import { constants as fsConstants, existsSync, promises as fs, type Dirent } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { CONNECTION_INTENT_AGENT_GUIDANCE } from "@paperclipai/shared";
@@ -3858,7 +3858,13 @@ async function resolveCommandPath(
     const absolute = path.isAbsolute(command)
       ? command
       : path.resolve(cwd, command);
-    return (await pathExists(absolute)) ? absolute : null;
+    for (const candidate of commandPathCandidates(path.dirname(absolute), path.basename(absolute), {
+      env,
+      includeBareName: true,
+    })) {
+      if (await pathExists(candidate)) return candidate;
+    }
+    return null;
   }
 
   const pathValue = env.PATH ?? env.Path ?? "";
@@ -3997,6 +4003,69 @@ export function ensurePathInEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
   if (typeof env.PATH === "string" && env.PATH.length > 0) return env;
   if (typeof env.Path === "string" && env.Path.length > 0) return env;
   return { ...env, PATH: defaultPathForPlatform() };
+}
+
+/**
+ * Host-local child envs on Windows: put Git for Windows' `bin` directory (bash.exe,
+ * sh.exe, git.exe) at the front of PATH so `bash` and `sh` resolve to Git Bash, not the
+ * WSL launcher. `usr\bin` is never added, so Windows `find` and `sort` keep precedence.
+ * Off win32 the same env object is returned. On win32 a new object is always returned
+ * and `env` is never mutated. Apply after `ensurePathInEnv`; never to a remote env.
+ */
+export function withWindowsGitBashPath(
+  env: NodeJS.ProcessEnv,
+  deps: { platform: NodeJS.Platform; exists: (candidate: string) => boolean } = {
+    platform: process.platform,
+    exists: existsSync,
+  },
+): NodeJS.ProcessEnv {
+  if (deps.platform !== "win32") return env;
+
+  const next: NodeJS.ProcessEnv = { ...env };
+  const keys = Object.keys(next).filter((key) => key.toLowerCase() === "path");
+  const pathKey =
+    keys.find((key) => key === "PATH") ??
+    keys.find((key) => key === "Path") ??
+    keys[0];
+  if (pathKey === undefined || typeof next[pathKey] !== "string") return next;
+
+  const win32 = path.win32;
+  const normalize = (entry: string) => entry.replace(/\\+$/, "").toLowerCase();
+  const envValue = (name: string) => {
+    const key = Object.keys(env).find((candidate) => candidate.toLowerCase() === name.toLowerCase());
+    const value = key === undefined ? undefined : env[key];
+    return typeof value === "string" && value.length > 0 ? value : undefined;
+  };
+
+  const entries = (next[pathKey] as string).split(";").filter(Boolean);
+  const candidates: string[] = [];
+  for (const entry of entries) {
+    const trimmed = entry.replace(/\\+$/, "");
+    if (trimmed.toLowerCase().endsWith("\\git\\cmd")) {
+      candidates.push(`${trimmed.slice(0, -"cmd".length)}bin`);
+    }
+  }
+  for (const [name, suffix] of [
+    ["ProgramFiles", "Git\\bin"],
+    ["ProgramFiles(x86)", "Git\\bin"],
+    ["LOCALAPPDATA", "Programs\\Git\\bin"],
+  ] as const) {
+    const base = envValue(name);
+    if (base) candidates.push(win32.join(base, suffix));
+  }
+
+  const found: string[] = [];
+  const seen = new Set<string>();
+  for (const candidate of candidates) {
+    const key = normalize(candidate);
+    if (seen.has(key) || !deps.exists(candidate)) continue;
+    seen.add(key);
+    found.push(candidate.replace(/\\+$/, ""));
+  }
+
+  for (const key of keys) delete next[key];
+  next[pathKey] = [...found, ...entries.filter((entry) => !seen.has(normalize(entry)))].join(";");
+  return next;
 }
 
 export async function ensureAbsoluteDirectory(
@@ -4652,7 +4721,7 @@ export async function ensurePaperclipSkillSymlink(
   linkSkill: (source: string, target: string) => Promise<void> = (
     linkSource,
     linkTarget,
-  ) => fs.symlink(linkSource, linkTarget),
+  ) => fs.symlink(linkSource, linkTarget, process.platform === "win32" ? "junction" : undefined),
 ): Promise<"created" | "repaired" | "skipped"> {
   const existing = await fs.lstat(target).catch(() => null);
   if (!existing) {
@@ -5061,7 +5130,7 @@ export async function runChildProcess(
     }
     delete rawMerged[SERVER_ENVIRONMENT_MARKER_KEY];
 
-    const mergedEnv = ensurePathInEnv(rawMerged);
+    const mergedEnv = withWindowsGitBashPath(ensurePathInEnv(rawMerged));
     if (opts.localProcessSandbox?.homeDir) {
       mergedEnv.HOME = opts.localProcessSandbox.homeDir;
     }

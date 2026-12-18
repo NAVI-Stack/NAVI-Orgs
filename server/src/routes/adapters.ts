@@ -53,6 +53,7 @@ import { badRequest, forbidden, HttpError } from "../errors.js";
 import { isCloudManagedInstance } from "../services/cloud-instance.js";
 import { assertExternalAdapterCodeAllowed } from "../services/adapter-code-policy.js";
 import { getHiddenSettings } from "../services/settings-visibility.js";
+import { npmInvocation } from "../services/npm-invocation.js";
 import { assertBoardOrgAccess, assertCompanyAccess, assertInstanceAdmin, getActorInfo } from "./authz.js";
 import { BUILTIN_ADAPTER_TYPES } from "../adapters/builtin-adapter-types.js";
 import { agentRunnerAvailability, type RunnerTarget } from "../services/agent-runner-selection.js";
@@ -386,7 +387,8 @@ export function adapterRoutes(options: {
 
         logger.info({ spec, pluginsDir }, "Installing adapter package via npm");
 
-        await execFileAsync("npm", ["install", "--no-save", spec], {
+        const npm = await npmInvocation(["install", "--no-save", spec]);
+        await execFileAsync(npm.command, npm.args, {
           cwd: pluginsDir,
           timeout: 120_000,
         });
@@ -628,7 +630,8 @@ export function adapterRoutes(options: {
     if (externalRecord.packageName && !externalRecord.localPath) {
       try {
         const pluginsDir = getAdapterPluginsDir();
-        await execFileAsync("npm", ["uninstall", externalRecord.packageName], {
+        const npm = await npmInvocation(["uninstall", externalRecord.packageName]);
+        await execFileAsync(npm.command, npm.args, {
           cwd: pluginsDir,
           timeout: 60_000,
         });
@@ -745,7 +748,8 @@ export function adapterRoutes(options: {
 
       logger.info({ type, packageName: record.packageName }, "Reinstalling adapter package via npm");
 
-      await execFileAsync("npm", ["install", "--no-save", record.packageName], {
+      const npm = await npmInvocation(["install", "--no-save", record.packageName]);
+      await execFileAsync(npm.command, npm.args, {
         cwd: pluginsDir,
         timeout: 120_000,
       });

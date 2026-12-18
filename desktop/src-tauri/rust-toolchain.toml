@@ -1,0 +1,3 @@
+[toolchain]
+# The machine default is the GNU toolchain without gcc; Tauri builds with MSVC.
+channel = "stable-x86_64-pc-windows-msvc"

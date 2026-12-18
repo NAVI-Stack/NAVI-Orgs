@@ -390,6 +390,33 @@ describe("seedManagedCodexHome", () => {
     }
   });
 
+  it("copies auth.json and logs once when symlinks are unavailable", async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), "paperclip-codex-seed-copy-"));
+    try {
+      const shared = path.join(root, "shared");
+      const target = path.join(root, "target");
+      await fs.mkdir(shared, { recursive: true });
+      await fs.writeFile(path.join(shared, "auth.json"), '{"OPENAI_API_KEY":"shared"}', "utf8");
+      vi.spyOn(fs, "symlink").mockRejectedValueOnce(Object.assign(new Error("denied"), { code: "EPERM" }));
+      const logs: string[] = [];
+      await seedManagedCodexHome(target, { CODEX_HOME: shared }, async (_stream, line) => logs.push(line));
+      expect(await fs.readFile(path.join(target, "auth.json"), "utf8")).toBe('{"OPENAI_API_KEY":"shared"}');
+      expect(logs.filter((line) => line.includes('Copied "auth.json"')).length).toBe(1);
+    } finally { await fs.rm(root, { recursive: true, force: true }); }
+  });
+
+  it("rethrows non-symlink errors", async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), "paperclip-codex-seed-error-"));
+    try {
+      const shared = path.join(root, "shared");
+      await fs.mkdir(shared, { recursive: true });
+      await fs.writeFile(path.join(shared, "auth.json"), "{}", "utf8");
+      vi.spyOn(fs, "symlink").mockRejectedValueOnce(Object.assign(new Error("io"), { code: "EIO" }));
+      await expect(seedManagedCodexHome(path.join(root, "target"), { CODEX_HOME: shared }, async () => {})).rejects.toMatchObject({ code: "EIO" });
+    } finally { await fs.rm(root, { recursive: true, force: true }); }
+  });
+
+
   it("writes an API-key auth.json into the home when an apiKey is supplied", async () => {
     const root = await fs.mkdtemp(path.join(os.tmpdir(), "paperclip-codex-seed-apikey-"));
     try {

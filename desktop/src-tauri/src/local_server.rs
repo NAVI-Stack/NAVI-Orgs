@@ -1,0 +1,778 @@
+//! The app's own local server process (design B2.3, R3-2, R3-8): spawn, launcher messages,
+//! readiness, log tee, graceful and forced stop, exit watch.
+//!
+//! One `Session` per spawned launcher. Three kinds of thread serve it: two readers (stdout,
+//! stderr), a waiter that owns the `Child`, and a supervisor that turns what happened into
+//! events. They share one mutex and condvar. `stop()` may be called from another thread at any
+//! time and is safe to call more than once.
+
+use std::collections::VecDeque;
+use std::fs::{self, File};
+use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
+
+use serde_json::Value;
+use url::Url;
+
+use crate::exec::EventSink;
+use crate::flow::{Db, Event};
+use crate::job::{self, Job};
+use crate::{external, logger, probe, proc};
+
+pub const READY_PREFIX: &str = "@@paperclip-desktop:ready ";
+pub const FOUND_PREFIX: &str = "@@paperclip-desktop:found ";
+
+/// Ready or found line: 10 min from spawn (a first run includes onboarding, builds, initdb).
+pub const READY_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+/// Health confirmation after the ready or found line.
+pub const HEALTH_TIMEOUT: Duration = Duration::from_secs(30);
+pub const HEALTH_INTERVAL: Duration = Duration::from_millis(500);
+/// Graceful stop of the app's server, from the stop request or from the ready line.
+pub const GRACEFUL_STOP: Duration = Duration::from_secs(90);
+/// Remaining job processes after node exits.
+pub const JOB_DRAIN: Duration = Duration::from_secs(5);
+/// Lines kept for the Details disclosure.
+pub const RING_LINES: usize = 50;
+/// How long the waiter lets the readers finish after node exits, so a ready line still in the
+/// pipe is not lost.
+const READER_GRACE: Duration = Duration::from_secs(1);
+/// Extra wait for the job to empty after `TerminateJobObject`.
+const TERMINATE_SETTLE: Duration = Duration::from_secs(2);
+
+pub const MSG_NODE_MISSING: &str = "Node.js isn't installed or isn't on PATH.";
+pub const MSG_STOPPED_DURING_STARTUP: &str = "It stopped during startup.";
+pub const MSG_START_TIMEOUT: &str = "It didn't finish starting in 10 minutes.";
+pub const MSG_FOUND_UNHEALTHY: &str = "A local server is already running but isn't responding.";
+
+/// The timeouts above, overridable so tests can use short ones.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Timeouts {
+    pub ready: Duration,
+    pub health: Duration,
+    pub health_interval: Duration,
+    pub graceful: Duration,
+    pub drain: Duration,
+}
+
+impl Default for Timeouts {
+    fn default() -> Self {
+        Timeouts {
+            ready: READY_TIMEOUT,
+            health: HEALTH_TIMEOUT,
+            health_interval: HEALTH_INTERVAL,
+            graceful: GRACEFUL_STOP,
+            drain: JOB_DRAIN,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Pure helpers
+
+/// The database a ready line describes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DbInfo {
+    pub data_dir: String,
+    pub pid: Option<u32>,
+}
+
+/// A message the launcher prints on stdout.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LauncherMsg {
+    Ready { url: String, database: Option<DbInfo> },
+    Found { url: String, pid: u32 },
+}
+
+fn http_url(value: &Value) -> Option<String> {
+    let text = value.as_str()?;
+    let url = Url::parse(text).ok()?;
+    (matches!(url.scheme(), "http" | "https") && url.host_str().is_some_and(|host| !host.is_empty()))
+        .then(|| text.to_string())
+}
+
+fn valid_pid(value: &Value) -> Option<u32> {
+    let pid = value.as_u64()?;
+    (1..=u64::from(u32::MAX)).contains(&pid).then_some(pid as u32)
+}
+
+/// Parses one launcher line. Only the two prefixes with valid JSON, an http(s) URL, pids in
+/// `1..=u32::MAX` and an absolute `dataDir` count; anything else is ordinary output (`None`).
+pub fn parse_launcher_line(line: &str) -> Option<LauncherMsg> {
+    let line = line.trim_end_matches(['\r', '\n']);
+    if let Some(rest) = line.strip_prefix(READY_PREFIX) {
+        let value: Value = serde_json::from_str(rest).ok()?;
+        let object = value.as_object()?;
+        let url = http_url(object.get("url")?)?;
+        let database = match object.get("database") {
+            None | Some(Value::Null) => None,
+            Some(Value::Object(db)) => {
+                let data_dir = db.get("dataDir")?.as_str()?;
+                if !Path::new(data_dir).is_absolute() {
+                    return None;
+                }
+                let pid = match db.get("pid") {
+                    None | Some(Value::Null) => None,
+                    Some(value) => Some(valid_pid(value)?),
+                };
+                Some(DbInfo { data_dir: data_dir.to_string(), pid })
+            }
+            Some(_) => return None,
+        };
+        return Some(LauncherMsg::Ready { url, database });
+    }
+    if let Some(rest) = line.strip_prefix(FOUND_PREFIX) {
+        let value: Value = serde_json::from_str(rest).ok()?;
+        let object = value.as_object()?;
+        return Some(LauncherMsg::Found { url: http_url(object.get("url")?)?, pid: valid_pid(object.get("pid")?)? });
+    }
+    None
+}
+
+/// The last `cap` non-empty output lines.
+#[derive(Debug, Clone)]
+pub struct Ring {
+    cap: usize,
+    lines: VecDeque<String>,
+}
+
+impl Ring {
+    pub fn new(cap: usize) -> Self {
+        Ring { cap, lines: VecDeque::new() }
+    }
+
+    /// Adds a line (without its line ending). Blank lines are skipped.
+    pub fn push(&mut self, line: &str) {
+        let line = line.trim_end_matches(['\r', '\n']);
+        if line.trim().is_empty() {
+            return;
+        }
+        if self.lines.len() == self.cap {
+            self.lines.pop_front();
+        }
+        self.lines.push_back(line.to_string());
+    }
+
+    pub fn tail(&self) -> Vec<String> {
+        self.lines.iter().cloned().collect()
+    }
+
+    pub fn len(&self) -> usize {
+        self.lines.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.lines.is_empty()
+    }
+}
+
+/// When a graceful stop must give up (design B2.3). With a ready line (or found line): 90 s after
+/// the later of the stop request and the ready line. Without one: the ready bound from spawn, so
+/// initdb and migrations are not hard-killed.
+pub fn graceful_deadline(stop_at: Instant, ready_at: Option<Instant>, spawn_at: Instant) -> Instant {
+    graceful_deadline_with(&Timeouts::default(), stop_at, ready_at, spawn_at)
+}
+
+pub fn graceful_deadline_with(
+    timeouts: &Timeouts,
+    stop_at: Instant,
+    ready_at: Option<Instant>,
+    spawn_at: Instant,
+) -> Instant {
+    match ready_at {
+        Some(ready_at) => stop_at.max(ready_at) + timeouts.graceful,
+        None => spawn_at + timeouts.ready,
+    }
+}
+
+/// The child's environment changes (R3-8): remove `PAPERCLIP_API_URL` (the server would report
+/// it as its own URL) and set `PAPERCLIP_OPEN_ON_LISTEN=false` (no browser tab). Everything else
+/// is inherited. Names match case-insensitively, as on Windows. Returns `(removals, overrides)`.
+pub fn child_env(parent_env: &[(String, String)]) -> (Vec<String>, Vec<(String, String)>) {
+    let mut removals: Vec<String> = parent_env
+        .iter()
+        .filter(|(key, _)| key.eq_ignore_ascii_case("PAPERCLIP_API_URL"))
+        .map(|(key, _)| key.clone())
+        .collect();
+    if removals.is_empty() {
+        removals.push("PAPERCLIP_API_URL".to_string());
+    }
+    let overrides = vec![("PAPERCLIP_OPEN_ON_LISTEN".to_string(), "false".to_string())];
+    (removals, overrides)
+}
+
+/// Decides who owns the app's database from the ready line (design B2.14). `membership(pid)` is
+/// whether the postmaster is in the app's job (`None` when the job or a call is unavailable).
+pub fn classify_database(database: Option<DbInfo>, membership: impl FnOnce(u32) -> Option<bool>) -> Db {
+    match database {
+        None | Some(DbInfo { pid: None, .. }) => Db::NotTracked,
+        Some(DbInfo { data_dir, pid: Some(pid) }) => match membership(pid) {
+            Some(true) => Db::App,
+            Some(false) => Db::Found { pid, data_dir },
+            None => Db::NotTracked,
+        },
+    }
+}
+
+/// The repo root: two levels above `CARGO_MANIFEST_DIR` (`desktop/src-tauri`). Deliberately not
+/// canonicalized, which would yield `\\?\` paths that break Node file URLs.
+pub fn repo_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(Path::parent)
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")))
+}
+
+/// Files the launcher needs, relative to the repo root.
+pub const PREFLIGHT_FILES: [&str; 5] = [
+    "cli/src/commands/run.ts",
+    "cli/src/runtime-info.ts",
+    "server/src/config.ts",
+    "server/node_modules/tsx/dist/loader.mjs",
+    "desktop/local-server/launch.mjs",
+];
+
+/// The first missing launcher file under `root`, if any.
+pub fn preflight(root: &Path) -> Result<(), PathBuf> {
+    for relative in PREFLIGHT_FILES {
+        let path = root.join(relative);
+        if !path.is_file() {
+            return Err(path);
+        }
+    }
+    Ok(())
+}
+
+/// The command that starts the launcher:
+/// `node --import <loader URL> <root>\desktop\local-server\launch.mjs <root>`, cwd `root`, hidden
+/// window, with the child environment of `child_env`. Err is the `LocalFailed` reason.
+pub fn launcher_command(root: &Path) -> Result<Command, String> {
+    if let Err(missing) = preflight(root) {
+        logger::error(format!("local server preflight failed: {} is missing", missing.display()));
+        return Err(format!("Run pnpm install in {}, then try again.", root.display()));
+    }
+    let loader = Url::from_file_path(root.join("server/node_modules/tsx/dist/loader.mjs")).map_err(|()| {
+        logger::error(format!("cannot make a file URL for the tsx loader under {}", root.display()));
+        MSG_STOPPED_DURING_STARTUP.to_string()
+    })?;
+    let mut command = proc::hidden_command("node");
+    command
+        .arg("--import")
+        .arg(loader.as_str())
+        .arg(root.join("desktop").join("local-server").join("launch.mjs"))
+        .arg(root)
+        .current_dir(root);
+    let parent: Vec<(String, String)> = std::env::vars_os()
+        .map(|(key, value)| (key.to_string_lossy().into_owned(), value.to_string_lossy().into_owned()))
+        .collect();
+    let (removals, overrides) = child_env(&parent);
+    for key in removals {
+        command.env_remove(key);
+    }
+    for (key, value) in overrides {
+        command.env(key, value);
+    }
+    Ok(command)
+}
+
+/// Best-effort path of the default instance's data directory, for the interrupted-setup warning.
+fn instance_dir_hint() -> PathBuf {
+    let home = std::env::var_os("PAPERCLIP_HOME")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("USERPROFILE")
+                .or_else(|| std::env::var_os("HOME"))
+                .map(|home| PathBuf::from(home).join(".paperclip"))
+        })
+        .unwrap_or_else(|| PathBuf::from(".paperclip"));
+    let instance = std::env::var("PAPERCLIP_INSTANCE_ID")
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or_else(|| "default".to_string());
+    home.join("instances").join(instance)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Log tee
+
+/// `<log_dir>\local-server.log`; the previous run is kept as `local-server.previous.log`.
+#[derive(Clone)]
+struct LogTee(Arc<Mutex<Option<File>>>);
+
+impl LogTee {
+    fn open(dir: &Path) -> LogTee {
+        let _ = fs::create_dir_all(dir);
+        let current = dir.join("local-server.log");
+        if current.exists() {
+            if let Err(err) = fs::rename(&current, dir.join("local-server.previous.log")) {
+                logger::warn(format!("could not keep the previous local server log: {err}"));
+            }
+        }
+        let file = match File::create(&current) {
+            Ok(file) => Some(file),
+            Err(err) => {
+                logger::error(format!("could not open {}: {err}", current.display()));
+                None
+            }
+        };
+        LogTee(Arc::new(Mutex::new(file)))
+    }
+
+    fn write_line(&self, line: &str) {
+        if let Ok(mut guard) = self.0.lock() {
+            if let Some(file) = guard.as_mut() {
+                let _ = writeln!(file, "{line}");
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Session
+
+struct St {
+    spawn_at: Instant,
+    /// When the ready or found line arrived.
+    ready_at: Option<Instant>,
+    stop_at: Option<Instant>,
+    /// The first launcher message, until the supervisor takes it.
+    msg: Option<LauncherMsg>,
+    /// Node exited (and its output was drained): the exit code.
+    exit: Option<Option<i32>>,
+    readers_open: u8,
+    ring: Ring,
+}
+
+struct Session {
+    pid: u32,
+    job: Option<Job>,
+    stdin: Mutex<Option<ChildStdin>>,
+    st: Mutex<St>,
+    cv: Condvar,
+    timeouts: Timeouts,
+    log: LogTee,
+}
+
+enum Health {
+    Healthy,
+    Unhealthy,
+    NodeExited,
+    StopRequested,
+}
+
+impl Session {
+    fn lock(&self) -> MutexGuard<'_, St> {
+        self.st.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn stop_requested(&self) -> bool {
+        self.lock().stop_at.is_some()
+    }
+
+    fn details(&self) -> Vec<String> {
+        self.lock().ring.tail()
+    }
+
+    /// Closes the launcher's stdin (its graceful stop signal) and records the request.
+    fn request_stop(&self) {
+        {
+            let mut st = self.lock();
+            if st.stop_at.is_none() {
+                st.stop_at = Some(Instant::now());
+            }
+        }
+        drop(self.stdin.lock().unwrap_or_else(PoisonError::into_inner).take());
+        self.cv.notify_all();
+    }
+
+    /// Waits until node has exited. `false` when `deadline` passes first.
+    fn wait_exit(&self, deadline: Option<Instant>) -> bool {
+        let mut st = self.lock();
+        loop {
+            if st.exit.is_some() {
+                return true;
+            }
+            let timeout = match deadline {
+                Some(deadline) => {
+                    let now = Instant::now();
+                    if now >= deadline {
+                        return false;
+                    }
+                    deadline - now
+                }
+                None => Duration::from_secs(3600),
+            };
+            st = self.cv.wait_timeout(st, timeout).unwrap_or_else(PoisonError::into_inner).0;
+        }
+    }
+
+    /// Kills the whole tree: the job, or `taskkill /F /T` when there is no job.
+    fn force_terminate(&self) {
+        match &self.job {
+            Some(job) => job.terminate(),
+            None => {
+                if let Err(err) = job::force_kill_tree(self.pid) {
+                    logger::error(format!("forced stop of local server {} failed: {err}", self.pid));
+                }
+            }
+        }
+    }
+
+    /// After node exited: waits up to the drain bound for the job to empty, then terminates what
+    /// is left with a warning.
+    fn drain(&self) {
+        let Some(job) = &self.job else {
+            return;
+        };
+        let deadline = Instant::now() + self.timeouts.drain;
+        loop {
+            match job.active_processes() {
+                Some(0) => return,
+                None => {
+                    logger::warn("could not read the job's process count; assuming it is empty");
+                    return;
+                }
+                Some(remaining) => {
+                    if Instant::now() >= deadline {
+                        logger::warn(format!(
+                            "{remaining} process(es) still in the local server job after {} s; terminating them",
+                            self.timeouts.drain.as_secs_f32()
+                        ));
+                        job.terminate();
+                        let settle = Instant::now() + TERMINATE_SETTLE;
+                        while job.active_processes().is_some_and(|count| count > 0) && Instant::now() < settle {
+                            std::thread::sleep(Duration::from_millis(50));
+                        }
+                        return;
+                    }
+                }
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    /// The stop sequence of design B2.3: close stdin, wait for node by the graceful deadline,
+    /// terminate the job when it passes, then drain.
+    fn stop(&self) {
+        self.request_stop();
+        let timed_out = {
+            let mut st = self.lock();
+            loop {
+                if st.exit.is_some() {
+                    break false;
+                }
+                let stop_at = st.stop_at.unwrap_or_else(Instant::now);
+                let deadline = graceful_deadline_with(&self.timeouts, stop_at, st.ready_at, st.spawn_at);
+                let now = Instant::now();
+                if now >= deadline {
+                    break true;
+                }
+                st = self.cv.wait_timeout(st, deadline - now).unwrap_or_else(PoisonError::into_inner).0;
+            }
+        };
+        if timed_out {
+            let had_ready = self.lock().ready_at.is_some();
+            logger::warn("the local server did not stop in time; terminating its processes");
+            if !had_ready {
+                logger::warn(format!(
+                    "no ready line was seen, so first-run setup may have been interrupted; check {}",
+                    instance_dir_hint().display()
+                ));
+            }
+            self.force_terminate();
+            self.wait_exit(Some(Instant::now() + self.timeouts.drain));
+        }
+        self.drain();
+    }
+
+    /// Sleeps up to `interval`, waking early when a stop is requested or (for the app's own
+    /// server) node exits.
+    fn pause(&self, interval: Duration, wake_on_exit: bool) {
+        let st = self.lock();
+        let _ = self
+            .cv
+            .wait_timeout_while(st, interval, |st| st.stop_at.is_none() && !(wake_on_exit && st.exit.is_some()))
+            .unwrap_or_else(PoisonError::into_inner);
+    }
+
+    /// Polls `<url>/api/health` every interval for up to the health timeout.
+    fn confirm_health(&self, url: &str, own_server: bool) -> Health {
+        let deadline = Instant::now() + self.timeouts.health;
+        loop {
+            if self.stop_requested() {
+                return Health::StopRequested;
+            }
+            if own_server && self.lock().exit.is_some() {
+                return Health::NodeExited;
+            }
+            if tauri::async_runtime::block_on(probe::check(url)).is_reachable() {
+                return Health::Healthy;
+            }
+            if Instant::now() >= deadline {
+                return Health::Unhealthy;
+            }
+            self.pause(self.timeouts.health_interval, own_server);
+        }
+    }
+
+    fn classify(&self, database: Option<DbInfo>) -> Db {
+        classify_database(database, |pid| {
+            let job = self.job.as_ref()?;
+            let process = external::ExternalProcess::open(pid)?;
+            job.contains(process.raw())
+        })
+    }
+}
+
+fn fail(session: &Session, sink: &EventSink, reason: &str) {
+    sink(Event::LocalFailed(reason.to_string(), session.details()));
+}
+
+fn spawn_reader<R: Read + Send + 'static>(session: Arc<Session>, stream: R, parse_messages: bool) {
+    std::thread::spawn(move || {
+        let mut reader = BufReader::new(stream);
+        let mut buffer = Vec::new();
+        loop {
+            buffer.clear();
+            match reader.read_until(b'\n', &mut buffer) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {}
+            }
+            let text = String::from_utf8_lossy(&buffer);
+            let line = text.trim_end_matches(['\r', '\n']);
+            session.log.write_line(line);
+            let mut st = session.lock();
+            st.ring.push(line);
+            if parse_messages && st.ready_at.is_none() {
+                if let Some(message) = parse_launcher_line(line) {
+                    st.ready_at = Some(Instant::now());
+                    st.msg = Some(message);
+                    session.cv.notify_all();
+                }
+            }
+        }
+        let mut st = session.lock();
+        st.readers_open = st.readers_open.saturating_sub(1);
+        session.cv.notify_all();
+    });
+}
+
+fn spawn_waiter(session: Arc<Session>, mut child: Child) {
+    std::thread::spawn(move || {
+        let code = child.wait().ok().and_then(|status| status.code());
+        let st = session.lock();
+        let (mut st, _) = session
+            .cv
+            .wait_timeout_while(st, READER_GRACE, |st| st.readers_open > 0)
+            .unwrap_or_else(PoisonError::into_inner);
+        st.exit = Some(code);
+        drop(st);
+        session.cv.notify_all();
+    });
+}
+
+/// Turns what the session does into events (design B2.3, R3-2). For the app's own server
+/// `LocalFailed` is sent only after node has exited and the job has drained, so the model's
+/// `Starting` state keeps a second start from being spawned on top of it.
+fn supervise(session: Arc<Session>, sink: EventSink) {
+    enum First {
+        Message(LauncherMsg),
+        Exited,
+        TimedOut,
+    }
+    let first = {
+        let mut st = session.lock();
+        loop {
+            if let Some(message) = st.msg.take() {
+                break First::Message(message);
+            }
+            if st.exit.is_some() {
+                break First::Exited;
+            }
+            let deadline = st.spawn_at + session.timeouts.ready;
+            let now = Instant::now();
+            if now >= deadline {
+                break First::TimedOut;
+            }
+            st = session.cv.wait_timeout(st, deadline - now).unwrap_or_else(PoisonError::into_inner).0;
+        }
+    };
+    match first {
+        First::Exited => {
+            let code = session.lock().exit.flatten();
+            logger::error(format!("the local server exited before it was ready (exit code {code:?})"));
+            session.drain();
+            if !session.stop_requested() {
+                fail(&session, &sink, MSG_STOPPED_DURING_STARTUP);
+            }
+        }
+        First::TimedOut => {
+            logger::error("the local server did not report ready in time; terminating it");
+            session.force_terminate();
+            session.wait_exit(Some(Instant::now() + session.timeouts.drain));
+            session.drain();
+            if !session.stop_requested() {
+                fail(&session, &sink, MSG_START_TIMEOUT);
+            }
+        }
+        First::Message(message) => on_message(&session, &sink, message),
+    }
+}
+
+fn on_message(session: &Arc<Session>, sink: &EventSink, message: LauncherMsg) {
+    let (url, found_pid, database) = match message {
+        LauncherMsg::Ready { url, database } => (url, None, database),
+        LauncherMsg::Found { url, pid } => (url, Some(pid), None),
+    };
+    let own_server = found_pid.is_none();
+    match session.confirm_health(&url, own_server) {
+        // `stop()` is already doing the work; nothing is reported.
+        Health::StopRequested => {}
+        Health::NodeExited => {
+            let code = session.lock().exit.flatten();
+            logger::error(format!(
+                "the local server exited before it answered {} (exit code {code:?})",
+                logger::origin_of(&url)
+            ));
+            session.drain();
+            fail(session, sink, MSG_STOPPED_DURING_STARTUP);
+        }
+        Health::Unhealthy => {
+            logger::error(format!("{} did not become healthy in time", logger::origin_of(&url)));
+            if own_server {
+                session.stop();
+                fail(session, sink, MSG_STOPPED_DURING_STARTUP);
+            } else {
+                session.wait_exit(Some(Instant::now() + session.timeouts.drain));
+                session.drain();
+                fail(session, sink, MSG_FOUND_UNHEALTHY);
+            }
+        }
+        Health::Healthy => match found_pid {
+            Some(pid) => {
+                sink(Event::LocalFound { url, pid });
+                external::watch_exit(pid, sink.clone());
+                // The launcher exits 0 right after a found line. Its job is not used again.
+                if !session.wait_exit(Some(Instant::now() + session.timeouts.drain)) {
+                    session.force_terminate();
+                }
+                session.drain();
+            }
+            None => {
+                let db = session.classify(database);
+                logger::info(format!("local server ready at {} (database: {db:?})", logger::origin_of(&url)));
+                sink(Event::LocalReady { url, db });
+                session.wait_exit(None);
+                if session.stop_requested() {
+                    return;
+                }
+                let code = session.lock().exit.flatten();
+                logger::error(format!("the local server exited unexpectedly (exit code {code:?})"));
+                // Typically an orphaned postmaster; a fresh job is created by the next start.
+                if let Some(job) = &session.job {
+                    job.terminate();
+                }
+                session.drain();
+                sink(Event::LocalExited(code));
+            }
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Public handle
+
+/// The app's own local server. At most one session is active (invariant I1, enforced by the
+/// reducer, which only spawns from `Stopped` or `Failed`).
+pub struct LocalServer {
+    timeouts: Timeouts,
+    log_dir: PathBuf,
+    current: Mutex<Option<Arc<Session>>>,
+}
+
+impl LocalServer {
+    pub fn new(log_dir: PathBuf, timeouts: Timeouts) -> Self {
+        LocalServer { timeouts, log_dir, current: Mutex::new(None) }
+    }
+
+    /// Spawns `command` (piped stdio is set here), puts it in a fresh job and starts the threads
+    /// that report what happens through `sink`. Err is the `LocalFailed` reason; nothing was
+    /// spawned then.
+    pub fn start(&self, mut command: Command, sink: EventSink) -> Result<(), String> {
+        let log = LogTee::open(&self.log_dir);
+        command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        let spawn_at = Instant::now();
+        let mut child = command.spawn().map_err(|err| {
+            logger::error(format!("could not start the local server: {err}"));
+            if err.kind() == ErrorKind::NotFound {
+                MSG_NODE_MISSING.to_string()
+            } else {
+                MSG_STOPPED_DURING_STARTUP.to_string()
+            }
+        })?;
+        let pid = child.id();
+        // Node boots for hundreds of milliseconds before it can spawn anything, so assigning the
+        // job right after spawn does not race in practice.
+        let job = match Job::new() {
+            Ok(job) => match job.assign(&child) {
+                Ok(()) => Some(job),
+                Err(err) => {
+                    logger::error(format!("could not put the local server in a job: {err}"));
+                    None
+                }
+            },
+            Err(err) => {
+                logger::error(format!("could not create the local server job: {err}"));
+                None
+            }
+        };
+        let stdin = child.stdin.take();
+        let stdout = child.stdout.take();
+        let stderr = child.stderr.take();
+        let session = Arc::new(Session {
+            pid,
+            job,
+            stdin: Mutex::new(stdin),
+            st: Mutex::new(St {
+                spawn_at,
+                ready_at: None,
+                stop_at: None,
+                msg: None,
+                exit: None,
+                readers_open: u8::from(stdout.is_some()) + u8::from(stderr.is_some()),
+                ring: Ring::new(RING_LINES),
+            }),
+            cv: Condvar::new(),
+            timeouts: self.timeouts,
+            log,
+        });
+        *self.current.lock().unwrap_or_else(PoisonError::into_inner) = Some(session.clone());
+        if let Some(stdout) = stdout {
+            spawn_reader(session.clone(), stdout, true);
+        }
+        if let Some(stderr) = stderr {
+            spawn_reader(session.clone(), stderr, false);
+        }
+        spawn_waiter(session.clone(), child);
+        std::thread::spawn(move || supervise(session, sink));
+        Ok(())
+    }
+
+    /// Stops the app's server and returns when node has exited and the job has drained (or the
+    /// graceful deadline passed and the job was terminated). Does nothing when none was started.
+    pub fn stop(&self) {
+        let session = self.current.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        if let Some(session) = session {
+            session.stop();
+        }
+    }
+
+    /// The launcher's process id, while a session exists.
+    pub fn pid(&self) -> Option<u32> {
+        self.current.lock().unwrap_or_else(PoisonError::into_inner).as_ref().map(|session| session.pid)
+    }
+}

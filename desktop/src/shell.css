@@ -1,0 +1,110 @@
+.paperclip-offline main {
+  max-width: var(--offline-content-width);
+}
+.paperclip-offline h1:focus {
+  outline: none;
+}
+.shell-section {
+  display: flex;
+  flex-direction: column;
+  gap: var(--offline-copy-gap);
+  width: 100%;
+  text-align: left;
+}
+.shell-section h2 {
+  margin: 0;
+  color: var(--offline-muted);
+  font-size: var(--offline-body-size);
+  font-weight: var(--offline-weight);
+}
+.shell-list {
+  display: flex;
+  flex-direction: column;
+  gap: var(--offline-copy-gap);
+  width: 100%;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.shell-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--offline-copy-gap);
+  padding: var(--offline-copy-gap);
+  border: var(--offline-stroke) solid var(--offline-border);
+  border-radius: var(--offline-radius);
+  text-align: left;
+}
+.shell-row-main {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+.shell-row-name {
+  overflow-wrap: anywhere;
+  font-weight: var(--offline-weight);
+}
+.shell-row-status {
+  color: var(--offline-muted);
+}
+.shell-row-actions {
+  display: flex;
+  gap: var(--offline-copy-gap);
+}
+.paperclip-offline button:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+.shell-form {
+  display: flex;
+  flex-direction: column;
+  gap: var(--offline-copy-gap);
+  width: 100%;
+  text-align: left;
+}
+.shell-form input {
+  min-height: var(--offline-control-height);
+  padding: var(--offline-copy-gap);
+  border: var(--offline-stroke) solid var(--offline-border);
+  border-radius: var(--offline-radius);
+  background: var(--offline-control);
+  color: inherit;
+  font: inherit;
+}
+.shell-form input:focus-visible {
+  outline: var(--offline-focus-width) solid var(--offline-focus);
+  outline-offset: var(--offline-focus-offset);
+}
+.shell-error {
+  color: var(--offline-foreground);
+}
+.shell-details {
+  width: 100%;
+  text-align: left;
+}
+.shell-details summary {
+  cursor: pointer;
+}
+.shell-details summary:focus-visible {
+  outline: var(--offline-focus-width) solid var(--offline-focus);
+  outline-offset: var(--offline-focus-offset);
+}
+.shell-details pre {
+  max-height: 12rem;
+  margin: var(--offline-copy-gap) 0 0;
+  padding: var(--offline-copy-gap);
+  overflow: auto;
+  border: var(--offline-stroke) solid var(--offline-border);
+  border-radius: var(--offline-radius);
+  color: var(--offline-muted);
+  white-space: pre-wrap;
+}
+.shell-status {
+  min-height: var(--offline-control-height);
+  max-width: var(--offline-content-width);
+  color: var(--offline-foreground);
+}
+.shell-status:empty {
+  display: none;
+}

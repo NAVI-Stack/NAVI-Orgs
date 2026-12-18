@@ -1,8 +1,9 @@
-import { existsSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { createServer } from "node:net";
 import path from "node:path";
 import { ensurePostgresDatabase, getPostgresDataDirectory } from "./client.js";
 import { createEmbeddedPostgresLogBuffer, formatEmbeddedPostgresError } from "./embedded-postgres-error.js";
+import { isLoopbackPortListening, removeStalePostmasterPid } from "./embedded-postgres-lock.js";
 import { prepareEmbeddedPostgresNativeRuntime } from "./embedded-postgres-native.js";
 import { resolveDatabaseTarget } from "./runtime-config.js";
 
@@ -97,8 +98,19 @@ async function ensureEmbeddedPostgresConnection(
   const selectedPort = await findAvailablePort(preferredPort);
   const postmasterPidFile = path.resolve(dataDir, "postmaster.pid");
   const pgVersionFile = path.resolve(dataDir, "PG_VERSION");
-  const runningPid = readRunningPostmasterPid(postmasterPidFile);
+  let runningPid = readRunningPostmasterPid(postmasterPidFile);
   const runningPort = readPidFilePort(postmasterPidFile);
+  if (runningPid) {
+    // A pid can outlive its postgres on Windows; a recorded pid that serves nothing
+    // on its port is a stale file, so fall through to adoption/start as if absent.
+    const ownerPort = runningPort ?? preferredPort;
+    if (!(await isLoopbackPortListening(ownerPort))) {
+      process.emitWarning(
+        `Ignoring stale embedded PostgreSQL pid file (pid=${runningPid} is not serving port ${ownerPort})`,
+      );
+      runningPid = null;
+    }
+  }
   const preferredAdminConnectionString = `postgres://paperclip:paperclip@127.0.0.1:${preferredPort}/postgres`;
   const logBuffer = createEmbeddedPostgresLogBuffer();
 
@@ -158,9 +170,7 @@ async function ensureEmbeddedPostgresConnection(
       });
     }
   }
-  if (existsSync(postmasterPidFile)) {
-    rmSync(postmasterPidFile, { force: true });
-  }
+  await removeStalePostmasterPid(postmasterPidFile);
   try {
     await instance.start();
   } catch (error) {

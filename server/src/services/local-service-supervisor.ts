@@ -567,25 +567,42 @@ export async function terminateLocalService(
     return await targetIsGone();
   };
 
-  try {
-    if (targetProcessGroup) {
-      process.kill(-record.processGroupId!, signal);
-    } else {
-      process.kill(record.pid, signal);
+  // process.kill on Windows only terminates the single pid, so a node parent
+  // leaves its children (and their listening port) behind. taskkill /T ends the tree.
+  const killWindowsTree = () =>
+    execFileAsync(
+      path.join(process.env.SystemRoot ?? "C:\\Windows", "System32", "taskkill.exe"),
+      ["/F", "/T", "/PID", String(record.pid)],
+      { windowsHide: true, timeout: 10_000 },
+    ).catch(() => undefined);
+
+  if (process.platform === "win32") {
+    await killWindowsTree();
+  } else {
+    try {
+      if (targetProcessGroup) {
+        process.kill(-record.processGroupId!, signal);
+      } else {
+        process.kill(record.pid, signal);
+      }
+    } catch {
+      if (await targetIsGone()) return;
     }
-  } catch {
-    if (await targetIsGone()) return;
   }
 
   if (await waitUntilGone(opts?.forceAfterMs ?? 2_000)) return;
-  try {
-    if (targetProcessGroup) {
-      process.kill(-record.processGroupId!, "SIGKILL");
-    } else {
-      process.kill(record.pid, "SIGKILL");
+  if (process.platform === "win32") {
+    await killWindowsTree();
+  } else {
+    try {
+      if (targetProcessGroup) {
+        process.kill(-record.processGroupId!, "SIGKILL");
+      } else {
+        process.kill(record.pid, "SIGKILL");
+      }
+    } catch {
+      // Ignore cleanup races.
     }
-  } catch {
-    // Ignore cleanup races.
   }
 
   if (await waitUntilGone(opts?.verifyAfterMs ?? 2_000)) return;

@@ -8,8 +8,11 @@ import { promisify } from "node:util";
 import { afterEach, describe, expect, it } from "vitest";
 import { CONNECTION_INTENT_AGENT_GUIDANCE } from "@paperclipai/shared";
 import {
-  commandPathCandidates,
   readPaperclipRuntimeSkillEntries,
+  commandPathCandidates,
+  resolveCommandForLogs,
+  withWindowsGitBashPath,
+  ensurePaperclipSkillSymlink,
   applyPaperclipWorkspaceEnv,
   appendWithByteCap,
   buildPersistentSkillSnapshot,
@@ -334,6 +337,57 @@ describe("commandPathCandidates", () => {
     expect(commandPathCandidates("bin", "codex-acp", { env: { PATHEXT: ".EXE;.CMD" } })).toEqual([
       path.join("bin", "codex-acp"),
     ]);
+  });
+});
+
+describe("withWindowsGitBashPath", () => {
+  const exists = new Set(["C:\\Git\\bin", "D:\\Git\\bin", "C:\\Program Files\\Git\\bin"]);
+  const deps = { platform: "win32" as NodeJS.Platform, exists: (candidate: string) => exists.has(candidate) };
+
+  it("prepends candidates in order, removes duplicates, and preserves the frozen input", () => {
+    const input = Object.freeze({ PATH: "D:\\Git\\cmd;C:\\Git\\bin;C:\\Git\\cmd;C:\\Git\\usr\\bin", Path: "ignored", ProgramFiles: "C:\\Program Files" });
+    const output = withWindowsGitBashPath(input, deps);
+    expect(output).not.toBe(input);
+    expect(output.PATH).toBe("D:\\Git\\bin;C:\\Git\\bin;C:\\Program Files\\Git\\bin;D:\\Git\\cmd;C:\\Git\\cmd;C:\\Git\\usr\\bin");
+    expect(output).not.toHaveProperty("Path");
+    expect(input.PATH).toBe("D:\\Git\\cmd;C:\\Git\\bin;C:\\Git\\cmd;C:\\Git\\usr\\bin");
+  });
+
+  it("uses PATH over Path and never adds usr\\\\bin", () => {
+    const output = withWindowsGitBashPath({ PATH: "D:\\Git\\cmd", Path: "C:\\Git\\cmd", ProgramFiles: "C:\\Program Files" }, deps);
+    expect(output.PATH).toBe("D:\\Git\\bin;C:\\Program Files\\Git\\bin;D:\\Git\\cmd");
+    expect(output.PATH).not.toContain("usr\\\\bin");
+  });
+
+  it("returns the same object off Windows", () => {
+    const input = { PATH: "/bin" };
+    expect(withWindowsGitBashPath(input, { platform: "linux", exists: () => true })).toBe(input);
+  });
+});
+
+describe("Windows command resolution", () => {
+  it.runIf(process.platform === "win32")("uses PATHEXT case for extensionless paths and probes extension-bearing paths once", async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), "resolve-command-"));
+    await fs.writeFile(path.join(dir, "tool.cmd"), "", "utf8");
+    const result = await resolveCommandForLogs("./tool", dir, { PATHEXT: ".EXE;.CMD" });
+    expect(result.toLowerCase()).toMatch(/tool\.cmd$/);
+    const explicit = await resolveCommandForLogs("./tool.exe", dir, { PATHEXT: ".EXE;.CMD" });
+    expect(explicit.toLowerCase()).toContain("tool.exe");
+  });
+});
+
+
+describe("ensurePaperclipSkillSymlink on Windows", () => {
+  it.runIf(process.platform === "win32")("creates a junction and skips an unchanged target", async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), "paperclip-skill-link-"));
+    try {
+      const source = path.join(root, "source");
+      const target = path.join(root, "target");
+      await fs.mkdir(source);
+      expect(await ensurePaperclipSkillSymlink(source, target)).toBe("created");
+      expect((await fs.lstat(target)).isSymbolicLink()).toBe(true);
+      expect(await ensurePaperclipSkillSymlink(source, target)).toBe("skipped");
+    } finally { await fs.rm(root, { recursive: true, force: true }); }
   });
 });
 

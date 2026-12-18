@@ -1,0 +1,11 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "default",
+  "description": "IPC for the bundled shell page in the main and servers windows. No remote URLs, so pages served from any http(s) origin get no IPC.",
+  "windows": ["main", "servers"],
+  "permissions": [
+    "core:default",
+    "core:window:allow-close",
+    "core:window:allow-set-focus"
+  ]
+}

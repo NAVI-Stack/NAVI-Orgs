@@ -1,7 +1,6 @@
 //! Paperclip desktop shell. Rust owns state, policy and process control; a static page renders
 //! what Rust reports (design B0).
 
-pub mod console_interrupt;
 pub mod exec;
 pub mod external;
 pub mod flow;
@@ -13,8 +12,8 @@ pub mod logger;
 pub mod menu;
 pub mod probe;
 pub mod proc;
-pub mod prompt;
 pub mod server_url;
+pub mod settings;
 pub mod shell;
 
 use std::sync::Arc;
@@ -25,6 +24,7 @@ use exec::TauriExec;
 use flow::{Close, Event};
 use history::History;
 use host::WindowsHost;
+use settings::SettingsFile;
 use shell::Shell;
 
 fn dispatch_from(app: &tauri::AppHandle, event: Event) {
@@ -38,7 +38,7 @@ fn dispatch_from(app: &tauri::AppHandle, event: Event) {
 pub fn run() {
     let app = tauri::Builder::default()
         // Registered first so a second launch is detected before anything else starts.
-        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+        .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
             let shutting_down = app
                 .try_state::<Arc<Shell>>()
                 .is_some_and(|shell| shell.model().close == Close::ShuttingDown);
@@ -50,6 +50,11 @@ pub fn run() {
                 let _ = main.unminimize();
                 let _ = main.set_focus();
             }
+            // A second launch with `--servers` or `--settings` opens the same thing as the
+            // Servers or Settings menu item.
+            if let Some(shell_event) = menu::event_for_args(&args) {
+                dispatch_from(app, shell_event);
+            }
         }))
         .on_menu_event(|app, event| {
             if let Some(shell_event) = menu::event_for(event.id().as_ref()) {
@@ -60,7 +65,9 @@ pub fn run() {
             shell::watch_state,
             shell::connect,
             shell::add_server,
-            shell::remove_server
+            shell::remove_server,
+            shell::set_settings,
+            shell::set_tab
         ])
         .setup(|app| {
             if let Ok(dir) = app.path().app_log_dir() {
@@ -73,11 +80,15 @@ pub fn run() {
             let main = app
                 .get_webview_window("main")
                 .ok_or("the main window is missing")?;
-            let shell_url = main.url()?;
-            #[cfg(windows)]
-            let main_hwnd = main.hwnd().map(|hwnd| hwnd.0 as isize).unwrap_or(0);
-            #[cfg(not(windows))]
-            let main_hwnd = 0isize;
+            // Not `main.url()`: the webview still reports about:blank during setup.
+            let use_https = app
+                .config()
+                .app
+                .windows
+                .iter()
+                .find(|window| window.label == "main")
+                .is_some_and(|window| window.use_https_scheme);
+            let shell_url = exec::shell_page_url(use_https);
 
             menu::install(&main)?;
 
@@ -87,14 +98,9 @@ pub fn run() {
                 .app_log_dir()
                 .unwrap_or_else(|_| std::env::temp_dir().join("ing.paperclip.desktop"));
             let host = WindowsHost::new(local_server::repo_root(), log_dir);
-            let exec = Arc::new(TauriExec::new(
-                app.handle().clone(),
-                main,
-                shell_url,
-                main_hwnd,
-                Box::new(host),
-            ));
-            let shell = Arc::new(Shell::new(history, exec.clone()));
+            let exec = Arc::new(TauriExec::new(app.handle().clone(), main, shell_url, Box::new(host)));
+            let settings = SettingsFile::at(app.path().app_config_dir()?.join("settings.json"));
+            let shell = Arc::new(Shell::with_settings(history, settings, exec.clone()));
             let weak = Arc::downgrade(&shell);
             exec.set_sink(Arc::new(move |event| {
                 if let Some(shell) = weak.upgrade() {
@@ -113,6 +119,7 @@ pub fn run() {
         .on_window_event(|window, event| match (window.label(), event) {
             ("main", WindowEvent::CloseRequested { api, .. }) => {
                 api.prevent_close();
+                logger::info("close requested");
                 dispatch_from(window.app_handle(), Event::CloseRequested);
             }
             ("servers", WindowEvent::Destroyed) => {

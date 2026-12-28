@@ -8,6 +8,7 @@ use std::collections::BTreeSet;
 pub use crate::history::Target;
 use crate::history::History;
 use crate::server_url::InvalidUrl;
+use crate::settings::{Settings, SettingsPatch};
 
 /// Why an event was refused. Only the event that triggered a dispatch can be rejected.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -34,20 +35,13 @@ pub enum View {
     Connected,
 }
 
-/// Ownership of the database behind the app's own local server.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Db {
-    /// The app's server started it (it is in the app's job).
-    App,
-    /// It was already running when the app's server started.
-    Found { pid: u32, data_dir: String },
-    /// External, or ownership could not be determined. Never prompts.
-    NotTracked,
-}
-
+/// Who started the running local server. A `Found` server (and any database it or the app's
+/// server found running) is never stopped by the app (decision 20).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Owner {
-    App { db: Db },
+    /// The app's own launcher started it.
+    App,
+    /// It was already running when the app looked.
     Found { pid: u32 },
 }
 
@@ -57,6 +51,13 @@ pub enum Local {
     Starting,
     Running { url: String, owner: Owner },
     Failed { reason: String, details: Vec<String> },
+}
+
+/// The tab of the Servers manager (decision 23).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tab {
+    Servers,
+    Settings,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -88,38 +89,25 @@ pub enum ServersWindow {
     Open,
 }
 
-/// What the close prompt asks about. `FoundDatabase` carries the database so the answer does
-/// not depend on the app's server still running (R3-4).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum AskKind {
-    FoundServer,
-    FoundDatabase { pid: u32, data_dir: String },
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Close {
     NotRequested,
-    Asking(AskKind),
     ShuttingDown,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct FoundDb {
-    pub pid: u32,
-    pub data_dir: String,
-}
-
-/// What the shutdown thread must stop.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+/// What the shutdown thread does with the app's own local server. A server (or database) the
+/// app found running is never part of a plan. Only one of the two is ever set.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct ShutdownPlan {
-    pub own_server: bool,
-    pub found_db: Option<FoundDb>,
-    pub found_server: Option<u32>,
+    /// Stop the app's server in the background (the "stop on close" setting is on).
+    pub stop_own_server: bool,
+    /// Leave the app's server running and let it outlive the app (the setting is off).
+    pub detach_own_server: bool,
 }
 
 impl ShutdownPlan {
     pub fn is_empty(&self) -> bool {
-        !self.own_server && self.found_db.is_none() && self.found_server.is_none()
+        !self.stop_own_server && !self.detach_own_server
     }
 }
 
@@ -140,7 +128,11 @@ pub struct Model {
     pub failed_attempts: BTreeSet<String>,
     pub form_error: Option<FormError>,
     pub servers_window: ServersWindow,
+    /// Which tab the manager shows (in `main` on the shell page and in the servers window).
+    pub tab: Tab,
     pub close: Close,
+    /// Persisted desktop settings (decision 21).
+    pub settings: Settings,
     /// Saved remote origins, newest first. Kept in sync with the history by the dispatcher.
     pub servers: Vec<String>,
     /// Source of `Op.id`.
@@ -160,7 +152,9 @@ impl Model {
             failed_attempts: BTreeSet::new(),
             form_error: None,
             servers_window: ServersWindow::Closed,
+            tab: Tab::Servers,
             close: Close::NotRequested,
+            settings: Settings::default(),
             servers: Vec::new(),
             op_seq: 0,
         }
@@ -192,17 +186,22 @@ pub enum Event {
     CheckOk(u64),
     CheckFailed(u64),
     ConnectLocal,
-    LocalReady { url: String, db: Db },
+    LocalReady { url: String },
     LocalFound { url: String, pid: u32 },
     LocalFailed(String, Vec<String>),
     LocalExited(Option<i32>),
     NavigateFailed(Target),
     Remove(String),
     ShowServers,
+    /// The native Settings menu item: the manager on its Settings tab.
+    ShowSettings,
+    /// A tab button in the manager.
+    SetTab(Tab),
     ServersWindowOpened,
     ServersWindowClosed,
     CloseRequested,
-    CloseAnswer(bool),
+    /// Change one or both settings (decision 21). Unset fields keep their value.
+    UpdateSettings(SettingsPatch),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -218,15 +217,16 @@ pub enum Effect {
     CloseServersWindow,
     HideMain,
     BeginShutdown(ShutdownPlan),
+    /// Persist these settings.
+    SaveSettings(Settings),
     Exit,
     // Deferred: run on their own thread after the lock is released.
     OpenServersWindow,
-    AskStopOnClose(AskKind),
 }
 
 impl Effect {
     pub fn is_deferred(&self) -> bool {
-        matches!(self, Effect::OpenServersWindow | Effect::AskStopOnClose(_))
+        matches!(self, Effect::OpenServersWindow)
     }
 }
 
@@ -236,6 +236,8 @@ pub fn apply(model: &mut Model, event: Event, _history: &History) -> Result<Vec<
     match event {
         Event::Launch(last) => match last {
             None => set_view(model, View::Manager),
+            // Decision 21 (a): with auto-start off, the app opens on the manager instead.
+            Some(Target::Local) if !model.settings.auto_start_local => set_view(model, View::Manager),
             Some(Target::Local) => connect_local(model, &mut fx)?,
             Some(Target::Remote(origin)) => connect_remote(model, origin, &mut fx)?,
         },
@@ -283,8 +285,8 @@ pub fn apply(model: &mut Model, event: Event, _history: &History) -> Result<Vec<
             }
         }
         Event::ConnectLocal => connect_local(model, &mut fx)?,
-        Event::LocalReady { url, db } => {
-            model.local = Local::Running { url: url.clone(), owner: Owner::App { db } };
+        Event::LocalReady { url } => {
+            model.local = Local::Running { url: url.clone(), owner: Owner::App };
             local_became_ready(model, url, &mut fx);
         }
         Event::LocalFound { url, pid } => {
@@ -338,23 +340,12 @@ pub fn apply(model: &mut Model, event: Event, _history: &History) -> Result<Vec<
             }
             fx.push(Effect::RemoveEntry(origin));
         }
-        Event::ShowServers => {
-            if model.close_requested() {
-                return Ok(fx);
-            }
-            model.form_error = None;
-            if model.main_on_shell {
-                set_view(model, View::Manager);
-            } else {
-                match model.servers_window {
-                    ServersWindow::Closed => {
-                        model.servers_window = ServersWindow::Opening { close_on_open: false };
-                        fx.push(Effect::OpenServersWindow);
-                    }
-                    ServersWindow::Opening { .. } | ServersWindow::Open => {
-                        fx.push(Effect::FocusServersWindow);
-                    }
-                }
+        Event::ShowServers => show_manager(model, Tab::Servers, &mut fx),
+        Event::ShowSettings => show_manager(model, Tab::Settings, &mut fx),
+        Event::SetTab(tab) => {
+            if !model.close_requested() {
+                model.tab = tab;
+                model.form_error = None;
             }
         }
         Event::ServersWindowOpened => {
@@ -373,47 +364,21 @@ pub fn apply(model: &mut Model, event: Event, _history: &History) -> Result<Vec<
                 return Ok(fx);
             }
             close_servers_window(model, &mut fx);
-            let ask = match &model.local {
-                Local::Running { owner: Owner::Found { .. }, .. } => Some(AskKind::FoundServer),
-                Local::Running { owner: Owner::App { db: Db::Found { pid, data_dir } }, .. } => {
-                    Some(AskKind::FoundDatabase { pid: *pid, data_dir: data_dir.clone() })
-                }
-                _ => None,
-            };
-            match ask {
-                Some(kind) => {
-                    model.close = Close::Asking(kind.clone());
-                    fx.push(Effect::AskStopOnClose(kind));
-                }
-                None => {
-                    model.close = Close::ShuttingDown;
-                    fx.push(Effect::HideMain);
-                    let plan = ShutdownPlan { own_server: own_server(model), ..ShutdownPlan::default() };
-                    fx.push(shutdown_effect(plan));
-                }
-            }
-        }
-        Event::CloseAnswer(stop) => {
-            let Close::Asking(kind) = model.close.clone() else {
-                return Ok(fx);
-            };
             model.close = Close::ShuttingDown;
             fx.push(Effect::HideMain);
-            let mut plan = ShutdownPlan { own_server: own_server(model), ..ShutdownPlan::default() };
-            if stop {
-                match kind {
-                    // R3-4: built from the prompt payload, whatever `local` is now.
-                    AskKind::FoundDatabase { pid, data_dir } => {
-                        plan.found_db = Some(FoundDb { pid, data_dir });
-                    }
-                    AskKind::FoundServer => {
-                        if let Local::Running { owner: Owner::Found { pid }, .. } = &model.local {
-                            plan.found_server = Some(*pid);
-                        }
-                    }
-                }
-            }
+            // Decision 20: no prompt. A server or database the app found running is left
+            // running; the app's own server follows the "stop on close" setting (decision 21).
+            let own = own_server(model);
+            let stop = model.settings.stop_local_on_close;
+            let plan = ShutdownPlan { stop_own_server: own && stop, detach_own_server: own && !stop };
             fx.push(shutdown_effect(plan));
+        }
+        Event::UpdateSettings(patch) => {
+            let updated = model.settings.apply(patch);
+            if updated != model.settings {
+                model.settings = updated;
+                fx.push(Effect::SaveSettings(updated));
+            }
         }
     }
     Ok(fx)
@@ -427,6 +392,27 @@ fn guard(model: &Model) -> Result<(), Rejection> {
         Err(Rejection::Busy)
     } else {
         Ok(())
+    }
+}
+
+/// The Servers menu item or the Settings menu item: shows the manager on `tab`. In `main` on the
+/// shell page it replaces the view; otherwise it opens (or focuses) the one servers window.
+fn show_manager(model: &mut Model, tab: Tab, fx: &mut Vec<Effect>) {
+    if model.close_requested() {
+        return;
+    }
+    model.form_error = None;
+    model.tab = tab;
+    if model.main_on_shell {
+        set_view(model, View::Manager);
+    } else {
+        match model.servers_window {
+            ServersWindow::Closed => {
+                model.servers_window = ServersWindow::Opening { close_on_open: false };
+                fx.push(Effect::OpenServersWindow);
+            }
+            ServersWindow::Opening { .. } | ServersWindow::Open => fx.push(Effect::FocusServersWindow),
+        }
     }
 }
 
@@ -444,12 +430,9 @@ fn op_matches(model: &Model, id: u64) -> bool {
     model.op.as_ref().is_some_and(|op| op.id == id)
 }
 
-/// The app's own server is (or will be) running, so shutdown must stop it.
+/// The app's own server is (or will be) running.
 fn own_server(model: &Model) -> bool {
-    matches!(
-        model.local,
-        Local::Starting | Local::Running { owner: Owner::App { .. }, .. }
-    )
+    matches!(model.local, Local::Starting | Local::Running { owner: Owner::App, .. })
 }
 
 fn shutdown_effect(plan: ShutdownPlan) -> Effect {

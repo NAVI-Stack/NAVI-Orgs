@@ -1,14 +1,18 @@
 //! The app's own local server process (design B2.3, R3-2, R3-8): spawn, launcher messages,
-//! readiness, log tee, graceful and forced stop, exit watch.
+//! readiness, log file, graceful and forced stop, detach, exit watch.
 //!
-//! One `Session` per spawned launcher. Three kinds of thread serve it: two readers (stdout,
-//! stderr), a waiter that owns the `Child`, and a supervisor that turns what happened into
+//! The launcher's stdout and stderr go straight to `local-server.log`, not through pipes, so the
+//! server can keep running after the app exits (decision 21, "stop on close" off) without
+//! writing to a dead pipe. The app reads the same file to see the ready line.
+//!
+//! One `Session` per spawned launcher. Three kinds of thread serve it: a tailer that follows the
+//! log file, a waiter that owns the `Child`, and a supervisor that turns what happened into
 //! events. They share one mutex and condvar. `stop()` may be called from another thread at any
 //! time and is safe to call more than once.
 
 use std::collections::VecDeque;
 use std::fs::{self, File};
-use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
@@ -18,12 +22,15 @@ use serde_json::Value;
 use url::Url;
 
 use crate::exec::EventSink;
-use crate::flow::{Db, Event};
+use crate::flow::Event;
 use crate::job::{self, Job};
 use crate::{external, logger, probe, proc};
 
 pub const READY_PREFIX: &str = "@@paperclip-desktop:ready ";
 pub const FOUND_PREFIX: &str = "@@paperclip-desktop:found ";
+/// Written to the launcher's stdin before it is closed, so the launcher ignores the end of stdin
+/// and keeps the server running (decision 21).
+pub const DETACH_COMMAND: &str = "detach";
 
 /// Ready or found line: 10 min from spawn (a first run includes onboarding, builds, initdb).
 pub const READY_TIMEOUT: Duration = Duration::from_secs(10 * 60);
@@ -36,9 +43,11 @@ pub const GRACEFUL_STOP: Duration = Duration::from_secs(90);
 pub const JOB_DRAIN: Duration = Duration::from_secs(5);
 /// Lines kept for the Details disclosure.
 pub const RING_LINES: usize = 50;
-/// How long the waiter lets the readers finish after node exits, so a ready line still in the
-/// pipe is not lost.
-const READER_GRACE: Duration = Duration::from_secs(1);
+/// How long the waiter lets the tailer finish after node exits, so a ready line still in the
+/// log file is not lost.
+const TAIL_GRACE: Duration = Duration::from_secs(1);
+/// How often the tailer looks for new output.
+const TAIL_INTERVAL: Duration = Duration::from_millis(100);
 /// Extra wait for the job to empty after `TerminateJobObject`.
 const TERMINATE_SETTLE: Duration = Duration::from_secs(2);
 
@@ -72,17 +81,10 @@ impl Default for Timeouts {
 // ---------------------------------------------------------------------------------------------
 // Pure helpers
 
-/// The database a ready line describes.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DbInfo {
-    pub data_dir: String,
-    pub pid: Option<u32>,
-}
-
-/// A message the launcher prints on stdout.
+/// A message the launcher prints.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LauncherMsg {
-    Ready { url: String, database: Option<DbInfo> },
+    Ready { url: String },
     Found { url: String, pid: u32 },
 }
 
@@ -98,30 +100,14 @@ fn valid_pid(value: &Value) -> Option<u32> {
     (1..=u64::from(u32::MAX)).contains(&pid).then_some(pid as u32)
 }
 
-/// Parses one launcher line. Only the two prefixes with valid JSON, an http(s) URL, pids in
-/// `1..=u32::MAX` and an absolute `dataDir` count; anything else is ordinary output (`None`).
+/// Parses one launcher line. Only the two prefixes with valid JSON, an http(s) URL and (for a
+/// found server) a pid in `1..=u32::MAX` count; anything else is ordinary output (`None`).
 pub fn parse_launcher_line(line: &str) -> Option<LauncherMsg> {
     let line = line.trim_end_matches(['\r', '\n']);
     if let Some(rest) = line.strip_prefix(READY_PREFIX) {
         let value: Value = serde_json::from_str(rest).ok()?;
         let object = value.as_object()?;
-        let url = http_url(object.get("url")?)?;
-        let database = match object.get("database") {
-            None | Some(Value::Null) => None,
-            Some(Value::Object(db)) => {
-                let data_dir = db.get("dataDir")?.as_str()?;
-                if !Path::new(data_dir).is_absolute() {
-                    return None;
-                }
-                let pid = match db.get("pid") {
-                    None | Some(Value::Null) => None,
-                    Some(value) => Some(valid_pid(value)?),
-                };
-                Some(DbInfo { data_dir: data_dir.to_string(), pid })
-            }
-            Some(_) => return None,
-        };
-        return Some(LauncherMsg::Ready { url, database });
+        return Some(LauncherMsg::Ready { url: http_url(object.get("url")?)? });
     }
     if let Some(rest) = line.strip_prefix(FOUND_PREFIX) {
         let value: Value = serde_json::from_str(rest).ok()?;
@@ -201,19 +187,6 @@ pub fn child_env(parent_env: &[(String, String)]) -> (Vec<String>, Vec<(String, 
     }
     let overrides = vec![("PAPERCLIP_OPEN_ON_LISTEN".to_string(), "false".to_string())];
     (removals, overrides)
-}
-
-/// Decides who owns the app's database from the ready line (design B2.14). `membership(pid)` is
-/// whether the postmaster is in the app's job (`None` when the job or a call is unavailable).
-pub fn classify_database(database: Option<DbInfo>, membership: impl FnOnce(u32) -> Option<bool>) -> Db {
-    match database {
-        None | Some(DbInfo { pid: None, .. }) => Db::NotTracked,
-        Some(DbInfo { data_dir, pid: Some(pid) }) => match membership(pid) {
-            Some(true) => Db::App,
-            Some(false) => Db::Found { pid, data_dir },
-            None => Db::NotTracked,
-        },
-    }
 }
 
 /// The repo root: two levels above `CARGO_MANIFEST_DIR` (`desktop/src-tauri`). Deliberately not
@@ -297,38 +270,29 @@ fn instance_dir_hint() -> PathBuf {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Log tee
+// Log file
 
-/// `<log_dir>\local-server.log`; the previous run is kept as `local-server.previous.log`.
-#[derive(Clone)]
-struct LogTee(Arc<Mutex<Option<File>>>);
+/// The three handles on `<log_dir>\local-server.log`: stdout and stderr of the launcher (one
+/// shared file object, so their output interleaves in order) and the tailer's read handle.
+struct LogFiles {
+    out: File,
+    err: File,
+    tail: File,
+}
 
-impl LogTee {
-    fn open(dir: &Path) -> LogTee {
-        let _ = fs::create_dir_all(dir);
-        let current = dir.join("local-server.log");
-        if current.exists() {
-            if let Err(err) = fs::rename(&current, dir.join("local-server.previous.log")) {
-                logger::warn(format!("could not keep the previous local server log: {err}"));
-            }
-        }
-        let file = match File::create(&current) {
-            Ok(file) => Some(file),
-            Err(err) => {
-                logger::error(format!("could not open {}: {err}", current.display()));
-                None
-            }
-        };
-        LogTee(Arc::new(Mutex::new(file)))
-    }
-
-    fn write_line(&self, line: &str) {
-        if let Ok(mut guard) = self.0.lock() {
-            if let Some(file) = guard.as_mut() {
-                let _ = writeln!(file, "{line}");
-            }
+/// Creates `local-server.log`; the previous run is kept as `local-server.previous.log`.
+fn open_log(dir: &Path) -> std::io::Result<LogFiles> {
+    fs::create_dir_all(dir)?;
+    let current = dir.join("local-server.log");
+    if current.exists() {
+        if let Err(err) = fs::rename(&current, dir.join("local-server.previous.log")) {
+            logger::warn(format!("could not keep the previous local server log: {err}"));
         }
     }
+    let out = File::create(&current)?;
+    let err = out.try_clone()?;
+    let tail = File::open(&current)?;
+    Ok(LogFiles { out, err, tail })
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -343,7 +307,10 @@ struct St {
     msg: Option<LauncherMsg>,
     /// Node exited (and its output was drained): the exit code.
     exit: Option<Option<i32>>,
-    readers_open: u8,
+    /// The waiter saw node exit. The tailer then reads what is left and stops.
+    child_exited: bool,
+    /// The tailer has read everything node wrote.
+    tail_done: bool,
     ring: Ring,
 }
 
@@ -354,7 +321,6 @@ struct Session {
     st: Mutex<St>,
     cv: Condvar,
     timeouts: Timeouts,
-    log: LogTee,
 }
 
 enum Health {
@@ -519,12 +485,23 @@ impl Session {
         }
     }
 
-    fn classify(&self, database: Option<DbInfo>) -> Db {
-        classify_database(database, |pid| {
-            let job = self.job.as_ref()?;
-            let process = external::ExternalProcess::open(pid)?;
-            job.contains(process.raw())
-        })
+    /// Lets the server outlive the app: tells the launcher to ignore the end of its stdin, then
+    /// stops the job from killing its processes when the app exits (decision 21).
+    fn detach(&self) {
+        {
+            let mut guard = self.stdin.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(stdin) = guard.as_mut() {
+                if let Err(err) = writeln!(stdin, "{DETACH_COMMAND}").and_then(|()| stdin.flush()) {
+                    logger::warn(format!("could not tell the local server launcher to detach: {err}"));
+                }
+            }
+            drop(guard.take());
+        }
+        if let Some(job) = &self.job {
+            if let Err(err) = job.release() {
+                logger::error(format!("could not detach the local server from its job: {err}"));
+            }
+        }
     }
 }
 
@@ -532,31 +509,59 @@ fn fail(session: &Session, sink: &EventSink, reason: &str) {
     sink(Event::LocalFailed(reason.to_string(), session.details()));
 }
 
-fn spawn_reader<R: Read + Send + 'static>(session: Arc<Session>, stream: R, parse_messages: bool) {
+/// Records one output line: the details ring, and the first launcher message.
+fn on_line(session: &Session, line: &str) {
+    let mut st = session.lock();
+    st.ring.push(line);
+    if st.ready_at.is_none() {
+        if let Some(message) = parse_launcher_line(line) {
+            st.ready_at = Some(Instant::now());
+            st.msg = Some(message);
+            session.cv.notify_all();
+        }
+    }
+}
+
+/// Follows the log file. Once node has exited it reads what is left and stops.
+fn spawn_tailer(session: Arc<Session>, mut file: File) {
     std::thread::spawn(move || {
-        let mut reader = BufReader::new(stream);
-        let mut buffer = Vec::new();
+        let mut pending: Vec<u8> = Vec::new();
+        let mut chunk = vec![0u8; 16 * 1024];
         loop {
-            buffer.clear();
-            match reader.read_until(b'\n', &mut buffer) {
-                Ok(0) | Err(_) => break,
-                Ok(_) => {}
-            }
-            let text = String::from_utf8_lossy(&buffer);
-            let line = text.trim_end_matches(['\r', '\n']);
-            session.log.write_line(line);
-            let mut st = session.lock();
-            st.ring.push(line);
-            if parse_messages && st.ready_at.is_none() {
-                if let Some(message) = parse_launcher_line(line) {
-                    st.ready_at = Some(Instant::now());
-                    st.msg = Some(message);
-                    session.cv.notify_all();
+            // Read the flag first, so output written before node exited is seen by the last pass.
+            let exited = session.lock().child_exited;
+            let mut read_any = false;
+            loop {
+                match file.read(&mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(count) => {
+                        read_any = true;
+                        pending.extend_from_slice(&chunk[..count]);
+                    }
                 }
             }
+            while let Some(newline) = pending.iter().position(|byte| *byte == b'\n') {
+                let rest = pending.split_off(newline + 1);
+                let text = String::from_utf8_lossy(&pending).into_owned();
+                pending = rest;
+                on_line(&session, text.trim_end_matches(['\r', '\n']));
+            }
+            if exited {
+                if !pending.is_empty() {
+                    let text = String::from_utf8_lossy(&pending).into_owned();
+                    on_line(&session, text.trim_end_matches(['\r', '\n']));
+                }
+                break;
+            }
+            if !read_any {
+                let st = session.lock();
+                let _ = session
+                    .cv
+                    .wait_timeout_while(st, TAIL_INTERVAL, |st| !st.child_exited)
+                    .unwrap_or_else(PoisonError::into_inner);
+            }
         }
-        let mut st = session.lock();
-        st.readers_open = st.readers_open.saturating_sub(1);
+        session.lock().tail_done = true;
         session.cv.notify_all();
     });
 }
@@ -564,10 +569,12 @@ fn spawn_reader<R: Read + Send + 'static>(session: Arc<Session>, stream: R, pars
 fn spawn_waiter(session: Arc<Session>, mut child: Child) {
     std::thread::spawn(move || {
         let code = child.wait().ok().and_then(|status| status.code());
+        session.lock().child_exited = true;
+        session.cv.notify_all();
         let st = session.lock();
         let (mut st, _) = session
             .cv
-            .wait_timeout_while(st, READER_GRACE, |st| st.readers_open > 0)
+            .wait_timeout_while(st, TAIL_GRACE, |st| !st.tail_done)
             .unwrap_or_else(PoisonError::into_inner);
         st.exit = Some(code);
         drop(st);
@@ -624,9 +631,9 @@ fn supervise(session: Arc<Session>, sink: EventSink) {
 }
 
 fn on_message(session: &Arc<Session>, sink: &EventSink, message: LauncherMsg) {
-    let (url, found_pid, database) = match message {
-        LauncherMsg::Ready { url, database } => (url, None, database),
-        LauncherMsg::Found { url, pid } => (url, Some(pid), None),
+    let (url, found_pid) = match message {
+        LauncherMsg::Ready { url } => (url, None),
+        LauncherMsg::Found { url, pid } => (url, Some(pid)),
     };
     let own_server = found_pid.is_none();
     match session.confirm_health(&url, own_server) {
@@ -663,9 +670,8 @@ fn on_message(session: &Arc<Session>, sink: &EventSink, message: LauncherMsg) {
                 session.drain();
             }
             None => {
-                let db = session.classify(database);
-                logger::info(format!("local server ready at {} (database: {db:?})", logger::origin_of(&url)));
-                sink(Event::LocalReady { url, db });
+                logger::info(format!("local server ready at {}", logger::origin_of(&url)));
+                sink(Event::LocalReady { url });
                 session.wait_exit(None);
                 if session.stop_requested() {
                     return;
@@ -699,12 +705,15 @@ impl LocalServer {
         LocalServer { timeouts, log_dir, current: Mutex::new(None) }
     }
 
-    /// Spawns `command` (piped stdio is set here), puts it in a fresh job and starts the threads
-    /// that report what happens through `sink`. Err is the `LocalFailed` reason; nothing was
-    /// spawned then.
+    /// Spawns `command` (stdio is set here: a stdin pipe, stdout and stderr into the log file),
+    /// puts it in a fresh job and starts the threads that report what happens through `sink`.
+    /// Err is the `LocalFailed` reason; nothing was spawned then.
     pub fn start(&self, mut command: Command, sink: EventSink) -> Result<(), String> {
-        let log = LogTee::open(&self.log_dir);
-        command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        let log = open_log(&self.log_dir).map_err(|err| {
+            logger::error(format!("could not open the local server log in {}: {err}", self.log_dir.display()));
+            MSG_STOPPED_DURING_STARTUP.to_string()
+        })?;
+        command.stdin(Stdio::piped()).stdout(Stdio::from(log.out)).stderr(Stdio::from(log.err));
         let spawn_at = Instant::now();
         let mut child = command.spawn().map_err(|err| {
             logger::error(format!("could not start the local server: {err}"));
@@ -731,8 +740,6 @@ impl LocalServer {
             }
         };
         let stdin = child.stdin.take();
-        let stdout = child.stdout.take();
-        let stderr = child.stderr.take();
         let session = Arc::new(Session {
             pid,
             job,
@@ -743,20 +750,15 @@ impl LocalServer {
                 stop_at: None,
                 msg: None,
                 exit: None,
-                readers_open: u8::from(stdout.is_some()) + u8::from(stderr.is_some()),
+                child_exited: false,
+                tail_done: false,
                 ring: Ring::new(RING_LINES),
             }),
             cv: Condvar::new(),
             timeouts: self.timeouts,
-            log,
         });
         *self.current.lock().unwrap_or_else(PoisonError::into_inner) = Some(session.clone());
-        if let Some(stdout) = stdout {
-            spawn_reader(session.clone(), stdout, true);
-        }
-        if let Some(stderr) = stderr {
-            spawn_reader(session.clone(), stderr, false);
-        }
+        spawn_tailer(session.clone(), log.tail);
         spawn_waiter(session.clone(), child);
         std::thread::spawn(move || supervise(session, sink));
         Ok(())
@@ -768,6 +770,15 @@ impl LocalServer {
         let session = self.current.lock().unwrap_or_else(PoisonError::into_inner).clone();
         if let Some(session) = session {
             session.stop();
+        }
+    }
+
+    /// Lets the app's server keep running after the app exits: the launcher ignores the end of
+    /// its stdin and the job no longer kills it. Does nothing when none was started.
+    pub fn detach(&self) {
+        let session = self.current.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        if let Some(session) = session {
+            session.detach();
         }
     }
 

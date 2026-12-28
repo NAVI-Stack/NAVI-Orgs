@@ -6,7 +6,6 @@ import {
   findRunningServerFrom,
   isAlive,
   isPaperclipHealthy,
-  readPostmasterPid,
   runLauncher,
 } from "./launcher-core.mjs";
 
@@ -27,13 +26,6 @@ await runLauncher({
     });
   },
   loadRunCommand: async () => (await load("cli/src/commands/run.ts")).runCommand,
-  describeDatabase: async () => {
-    const { loadConfig } = await load("server/src/config.ts");
-    const config = loadConfig();
-    if (config.databaseUrl) return null;
-    const dataDir = resolve(config.embeddedPostgresDataDir);
-    return { dataDir, pid: readPostmasterPid(join(dataDir, "postmaster.pid")) };
-  },
   stdin: process.stdin,
   write: (text) => process.stdout.write(text),
   exit: (code) => process.exit(code),

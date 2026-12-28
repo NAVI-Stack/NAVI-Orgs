@@ -8,9 +8,6 @@ use std::io;
 
 use crate::proc;
 
-/// A process handle, as the Win32 API sees it.
-pub type RawHandle = *mut core::ffi::c_void;
-
 /// Kills `pid` and its descendants: `%SystemRoot%\System32\taskkill.exe /F /T /PID <pid>`.
 /// Used when no job is available. Returns whether taskkill reported success.
 pub fn force_kill_tree(pid: u32) -> io::Result<bool> {
@@ -39,13 +36,11 @@ mod imp {
 
     use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
     use windows_sys::Win32::System::JobObjects::{
-        AssignProcessToJobObject, CreateJobObjectW, IsProcessInJob, JobObjectBasicAccountingInformation,
+        AssignProcessToJobObject, CreateJobObjectW, JobObjectBasicAccountingInformation,
         JobObjectExtendedLimitInformation, QueryInformationJobObject, SetInformationJobObject,
         TerminateJobObject, JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
         JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
     };
-
-    use super::RawHandle;
 
     pub struct Job {
         handle: HANDLE,
@@ -64,22 +59,34 @@ mod imp {
                 return Err(io::Error::last_os_error());
             }
             let job = Job { handle };
+            job.set_kill_on_close(true)?; // Drop closes the handle on error.
+            Ok(job)
+        }
+
+        fn set_kill_on_close(&self, kill: bool) -> io::Result<()> {
             // SAFETY: an all-zero struct is a valid starting value for this plain C struct.
             let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
-            info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            info.BasicLimitInformation.LimitFlags = if kill { JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE } else { 0 };
             // SAFETY: `info` is a valid struct of the stated size for the stated class.
             let ok = unsafe {
                 SetInformationJobObject(
-                    job.handle,
+                    self.handle,
                     JobObjectExtendedLimitInformation,
                     (&info as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
                     std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
                 )
             };
             if ok == 0 {
-                return Err(io::Error::last_os_error()); // Drop closes the handle.
+                Err(io::Error::last_os_error())
+            } else {
+                Ok(())
             }
-            Ok(job)
+        }
+
+        /// Stops the job from killing its processes when its handle closes, so they outlive the
+        /// app (the "stop on close" setting is off).
+        pub fn release(&self) -> io::Result<()> {
+            self.set_kill_on_close(false)
         }
 
         /// Adds `child` to the job.
@@ -90,18 +97,6 @@ mod imp {
                 Err(io::Error::last_os_error())
             } else {
                 Ok(())
-            }
-        }
-
-        /// Whether the process behind `process` is in this job. `None` when the call fails.
-        pub fn contains(&self, process: RawHandle) -> Option<bool> {
-            let mut result = 0i32;
-            // SAFETY: `result` is a valid out pointer; the handles are valid for the call.
-            let ok = unsafe { IsProcessInJob(process, self.handle, &mut result) };
-            if ok == 0 {
-                None
-            } else {
-                Some(result != 0)
             }
         }
 
@@ -150,19 +145,20 @@ mod imp {
 mod imp {
     use std::io;
     use std::process::Child;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Mutex;
 
-    use super::RawHandle;
     use crate::proc;
 
-    /// Stub: remembers child pids and kills them on `terminate` and on drop.
+    /// Stub: remembers child pids and kills them on `terminate` and on drop (unless released).
     pub struct Job {
         pids: Mutex<Vec<u32>>,
+        released: AtomicBool,
     }
 
     impl Job {
         pub fn new() -> io::Result<Job> {
-            Ok(Job { pids: Mutex::new(Vec::new()) })
+            Ok(Job { pids: Mutex::new(Vec::new()), released: AtomicBool::new(false) })
         }
 
         pub fn assign(&self, child: &Child) -> io::Result<()> {
@@ -170,8 +166,9 @@ mod imp {
             Ok(())
         }
 
-        pub fn contains(&self, _process: RawHandle) -> Option<bool> {
-            None
+        pub fn release(&self) -> io::Result<()> {
+            self.released.store(true, Ordering::SeqCst);
+            Ok(())
         }
 
         pub fn active_processes(&self) -> Option<u32> {
@@ -187,7 +184,9 @@ mod imp {
 
     impl Drop for Job {
         fn drop(&mut self) {
-            self.terminate();
+            if !self.released.load(Ordering::SeqCst) {
+                self.terminate();
+            }
         }
     }
 }

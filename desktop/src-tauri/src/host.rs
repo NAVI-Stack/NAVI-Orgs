@@ -1,15 +1,15 @@
-//! `WindowsHost`: the real `LocalHost` (design B2.3, B2.6, B2.14). It starts and stops the app's
-//! local server, shows the close prompt and opens the servers window. All paths under
-//! `%APPDATA%` and `%LOCALAPPDATA%` come from Tauri's `app_config_dir` and `app_log_dir`
-//! (the log directory is passed in by `setup`).
+//! `WindowsHost`: the real `LocalHost` (design B2.3, B2.6). It starts, stops or detaches the
+//! app's local server and opens the servers window. Paths under `%APPDATA%` and `%LOCALAPPDATA%`
+//! come from Tauri's `app_config_dir` and `app_log_dir` (the log directory is passed in by
+//! `setup`).
 
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use crate::exec::{HostContext, LocalHost};
-use crate::flow::{AskKind, Event, ShutdownPlan};
+use crate::flow::{Event, ShutdownPlan};
 use crate::local_server::{self, LocalServer, Timeouts};
-use crate::{external, logger, menu, prompt};
+use crate::{logger, menu};
 
 pub struct WindowsHost {
     root: PathBuf,
@@ -35,20 +35,27 @@ impl LocalHost for WindowsHost {
         }
     }
 
-    /// Runs the plan on one background thread, in order: the app's server, a found database, a
-    /// found server. Then the app exits. The window is already hidden.
+    /// Runs the plan on one background thread: stop the app's server, or let it outlive the app.
+    /// Then the app exits. The window is already hidden. A server or database the app found
+    /// running is never touched (decision 20).
     fn begin_shutdown(&self, plan: ShutdownPlan, ctx: &HostContext) {
         let server = self.server.clone();
         let app = ctx.app.clone();
+        logger::info(format!(
+            "closing: {}",
+            if plan.stop_own_server {
+                "stopping the local server the app started"
+            } else if plan.detach_own_server {
+                "leaving the local server the app started running"
+            } else {
+                "no local server of the app to stop"
+            }
+        ));
         std::thread::spawn(move || {
-            if plan.own_server {
+            if plan.stop_own_server {
                 server.stop();
-            }
-            if let Some(db) = &plan.found_db {
-                external::stop_found_database(db);
-            }
-            if let Some(pid) = plan.found_server {
-                external::stop_found_server(pid);
+            } else if plan.detach_own_server {
+                server.detach();
             }
             logger::info("shutdown finished; exiting");
             app.exit(0);
@@ -57,10 +64,5 @@ impl LocalHost for WindowsHost {
 
     fn open_servers_window(&self, ctx: &HostContext) {
         menu::open_servers_window(&ctx.app, &ctx.sink);
-    }
-
-    fn ask_stop_on_close(&self, kind: AskKind, ctx: &HostContext) {
-        let stop = prompt::ask(ctx.main_hwnd, &kind);
-        (ctx.sink)(Event::CloseAnswer(stop));
     }
 }

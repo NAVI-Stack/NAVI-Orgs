@@ -1,17 +1,14 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
-import { mkdtempSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
-import { tmpdir } from "node:os";
 import {
+  DETACH_COMMAND,
   FOUND_PREFIX,
   READY_PREFIX,
   findRunningServerFrom,
   isAlive,
   isPaperclipHealthy,
   parseNetstatListening,
-  readPostmasterPid,
   runLauncher,
 } from "./launcher-core.mjs";
 
@@ -23,7 +20,7 @@ function harness(overrides = {}) {
   return { stdin, output, exits, write: (line) => output.push(line), exit: (code) => exits.push(code), ...overrides };
 }
 
-test("found server writes found line, exits zero, and never starts", async () => {
+ test("found server writes found line, exits zero, and never starts", async () => {
   let loaded = false;
   const h = harness({ findRunningServer: async () => ({ url: "http://127.0.0.1:3000", pid: 8 }), loadRunCommand: async () => { loaded = true; } });
   await runLauncher(h);
@@ -48,7 +45,7 @@ test("stop during lookup exits without loading or running the server", async () 
   assert.equal(h.exits.at(-1), 0);
 });
 
-test("ready line includes database and stop after ready calls shutdown", async () => {
+test("ready line contains only the URL and stop after ready calls shutdown", async () => {
   let server;
   const h = harness({
     findRunningServer: async () => null,
@@ -57,23 +54,48 @@ test("ready line includes database and stop after ready calls shutdown", async (
       await options.afterStart(server);
       h.stdin.emit("end");
     },
-    describeDatabase: () => ({ dataDir: "data", pid: 42 }),
   });
   await runLauncher(h);
-  assert.match(h.output.join(""), new RegExp(`${READY_PREFIX}.*\"database\":\\{`));
+  assert.match(h.output.join(""), new RegExp(`${READY_PREFIX}.*"url":"http://localhost:4000"`));
+  assert.doesNotMatch(h.output.join(""), /database/);
   assert.equal(server.signal, "SIGTERM");
   assert.equal(h.exits.at(-1), 0);
 });
 
-test("describeDatabase failure reports database null and stop during startup shuts down after ready", async () => {
+test("detach split across data chunks keeps the server after stdin ends", async () => {
+  let release;
+  let stopped = false;
+  const running = new Promise((resolve) => { release = resolve; });
+  const h = harness({
+    findRunningServer: async () => null,
+    loadRunCommand: async () => async (options) => {
+      const server = { apiUrl: "http://localhost:4001/api", shutdown: async () => { stopped = true; } };
+      await options.afterStart(server);
+      await running;
+    },
+  });
+  const pending = runLauncher(h);
+  await new Promise((resolve) => setImmediate(resolve));
+  h.stdin.emit("data", DETACH_COMMAND.slice(0, 3));
+  h.stdin.emit("data", `${DETACH_COMMAND.slice(3)}\n`);
+  h.stdin.emit("end");
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(stopped, false);
+  assert.deepEqual(h.exits, []);
+  release();
+  await pending;
+  assert.equal(stopped, false);
+  assert.deepEqual(h.exits, []);
+});
+
+test("end without detach still stops during startup after ready", async () => {
   let release;
   let server;
   const gate = new Promise((resolve) => { release = resolve; });
   const h = harness({
     findRunningServer: async () => null,
-    describeDatabase: () => { throw new Error("database unavailable"); },
     loadRunCommand: async () => async (options) => {
-      server = { apiUrl: "http://localhost:4001/api", shutdown: async () => { server.stopped = true; } };
+      server = { apiUrl: "http://localhost:4002/api", shutdown: async () => { server.stopped = true; } };
       const started = options.afterStart(server);
       h.stdin.emit("end");
       await started;
@@ -84,8 +106,6 @@ test("describeDatabase failure reports database null and stop during startup shu
   await new Promise((resolve) => setImmediate(resolve));
   release();
   await pending;
-  assert.match(h.output.join(""), /database ownership unknown/);
-  assert.match(h.output.join(""), new RegExp(`${READY_PREFIX}.*database\\":null`));
   assert.equal(server.stopped, true);
   assert.equal(h.exits.at(-1), 0);
 });
@@ -126,14 +146,6 @@ test("health accepts only 2xx JSON objects with string status and observes timeo
     globalThis.fetch = async () => { throw new Error("timeout"); };
     assert.equal(await isPaperclipHealthy("http://localhost:1", { timeoutMs: 1 }), false);
   } finally { globalThis.fetch = original; }
-});
-
-test("readPostmasterPid accepts a positive first line only", () => {
-  const dir = mkdtempSync(join(tmpdir(), "paperclip-pid-"));
-  const file = join(dir, "postmaster.pid");
-  writeFileSync(file, "1234\nother"); assert.equal(readPostmasterPid(file), 1234);
-  writeFileSync(file, "garbage\n123"); assert.equal(readPostmasterPid(file), null);
-  assert.equal(readPostmasterPid(join(dir, "missing")), null);
 });
 
 test("port ownership checks reject stale or throwing owners", async () => {

@@ -108,3 +108,31 @@
 .shell-status:empty {
   display: none;
 }
+.shell-tabs {
+  display: flex;
+  gap: var(--offline-copy-gap);
+  width: 100%;
+}
+.shell-tabs button[aria-selected="true"] {
+  border-color: var(--offline-focus);
+}
+.shell-settings {
+  display: flex;
+  flex-direction: column;
+  gap: var(--offline-copy-gap);
+  width: 100%;
+  text-align: left;
+}
+.shell-setting {
+  display: flex;
+  align-items: center;
+  gap: var(--offline-copy-gap);
+  padding: var(--offline-copy-gap);
+  border: var(--offline-stroke) solid var(--offline-border);
+  border-radius: var(--offline-radius);
+  cursor: pointer;
+}
+.shell-setting input:focus-visible {
+  outline: var(--offline-focus-width) solid var(--offline-focus);
+  outline-offset: var(--offline-focus-offset);
+}

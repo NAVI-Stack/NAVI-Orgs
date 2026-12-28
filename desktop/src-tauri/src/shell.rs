@@ -10,9 +10,10 @@ use tauri::{State, WebviewWindow};
 use tokio::sync::watch;
 
 use crate::flow::{
-    self, Effect, Event, FailureReason, FormError, Local, Model, Op, OpKind, Rejection, Target, View,
+    self, Effect, Event, FailureReason, FormError, Local, Model, Op, OpKind, Rejection, Tab, Target, View,
 };
 use crate::history::History;
+use crate::settings::{Settings, SettingsFile, SettingsPatch};
 use crate::{logger, server_url};
 
 pub const INVALID_URL_MESSAGE: &str = "Enter an address like https://paperclip.example.com.";
@@ -34,6 +35,7 @@ pub trait Exec: Send + Sync + 'static {
 struct Inner {
     model: Model,
     history: History,
+    settings_file: SettingsFile,
 }
 
 pub struct Shell {
@@ -43,11 +45,18 @@ pub struct Shell {
 }
 
 impl Shell {
+    /// A shell whose settings are not persisted (defaults).
     pub fn new(history: History, exec: Arc<dyn Exec>) -> Self {
+        Shell::with_settings(history, SettingsFile::in_memory(), exec)
+    }
+
+    /// A shell that loads its settings from `settings_file` and saves changes back to it.
+    pub fn with_settings(history: History, settings_file: SettingsFile, exec: Arc<dyn Exec>) -> Self {
         let mut model = Model::new();
         model.servers = history.remotes();
+        model.settings = settings_file.load();
         let (version_tx, _) = watch::channel(model.version);
-        Shell { state: Mutex::new(Inner { model, history }), version_tx, exec }
+        Shell { state: Mutex::new(Inner { model, history, settings_file }), version_tx, exec }
     }
 
     fn lock(&self) -> MutexGuard<'_, Inner> {
@@ -60,7 +69,7 @@ impl Shell {
     pub fn dispatch(&self, event: Event) -> Result<(), Rejection> {
         let deferred = {
             let mut guard = self.lock();
-            let Inner { model, history } = &mut *guard;
+            let Inner { model, history, settings_file } = &mut *guard;
             let mut queue = VecDeque::from([event]);
             let mut deferred = Vec::new();
             let mut triggering = true;
@@ -84,6 +93,7 @@ impl Shell {
                             history.remove(origin);
                             model.servers = history.remotes();
                         }
+                        Effect::SaveSettings(settings) => settings_file.save(settings),
                         _ => {}
                     }
                     if effect.is_deferred() {
@@ -133,6 +143,7 @@ impl Shell {
 pub struct Snapshot {
     pub version: u64,
     pub view: &'static str,
+    pub tab: &'static str,
     pub target: Option<Target>,
     pub failure: Option<Failure>,
     pub current: Option<Target>,
@@ -140,6 +151,7 @@ pub struct Snapshot {
     pub servers: Vec<ServerRow>,
     pub op: Option<OpSnapshot>,
     pub form_error: Option<FormErrorSnapshot>,
+    pub settings: Settings,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -248,6 +260,10 @@ pub fn snapshot_for(label: &str, model: &Model) -> Option<Snapshot> {
     Some(Snapshot {
         version: model.version,
         view,
+        tab: match model.tab {
+            Tab::Servers => "servers",
+            Tab::Settings => "settings",
+        },
         target,
         failure,
         current: model.current.clone(),
@@ -255,6 +271,7 @@ pub fn snapshot_for(label: &str, model: &Model) -> Option<Snapshot> {
         servers,
         op,
         form_error,
+        settings: model.settings,
     })
 }
 
@@ -307,6 +324,23 @@ pub async fn add_server(shell: State<'_, Arc<Shell>>, input: String) -> Result<(
     shell
         .dispatch(Event::AddServer(server_url::normalize(&input)))
         .map_err(CommandError::from)
+}
+
+/// Switches the manager tab ("servers" or "settings").
+#[tauri::command]
+pub async fn set_tab(shell: State<'_, Arc<Shell>>, tab: String) -> Result<(), CommandError> {
+    let tab = match tab.as_str() {
+        "servers" => Tab::Servers,
+        "settings" => Tab::Settings,
+        _ => return Ok(()),
+    };
+    shell.dispatch(Event::SetTab(tab)).map_err(CommandError::from)
+}
+
+/// Changes one or both settings; fields left out keep their value.
+#[tauri::command]
+pub async fn set_settings(shell: State<'_, Arc<Shell>>, patch: SettingsPatch) -> Result<(), CommandError> {
+    shell.dispatch(Event::UpdateSettings(patch)).map_err(CommandError::from)
 }
 
 #[tauri::command]

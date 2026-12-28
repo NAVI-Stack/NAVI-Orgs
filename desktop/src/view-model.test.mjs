@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { viewModel } from "./view-model.mjs";
+import { viewModel, visibleFormError } from "./view-model.mjs";
 
 const remote = "https://paperclip.example.com/";
 const other = "https://other.example.com/";
@@ -90,4 +90,30 @@ test("shows form errors from data and maps the servers window to manager", () =>
   const unreachable = viewModel({ view: "manager", formError: { kind: "unreachable" } });
   assert.equal(unreachable.formError, "Can't reach that server.");
   assert.equal(viewModel({ view: "starting" }, "servers").view, "manager");
+});
+
+test("hides a form error after collapse and renders both settings switches", () => {
+  assert.equal(visibleFormError({ formOpen: true, formError: "x", dismissed: false }), "x");
+  assert.equal(visibleFormError({ formOpen: false, formError: "x", dismissed: false }), "");
+  assert.equal(visibleFormError({ formOpen: true, formError: "x", dismissed: true }), "");
+
+  const servers = viewModel({ view: "manager", local: local("stopped") });
+  assert.deepEqual(servers.tabs, [
+    { id: "servers", label: "Servers", selected: true },
+    { id: "settings", label: "Settings", selected: false },
+  ]);
+  assert.equal(servers.heading, "Servers");
+  assert.ok(servers.localRow);
+  assert.equal(servers.showAddServer, true);
+
+  const settings = viewModel({ view: "manager", tab: "settings", settings: { autoStartLocal: false, stopLocalOnClose: true } });
+  assert.equal(settings.heading, "Settings");
+  assert.equal(settings.localRow, null);
+  assert.equal(settings.showAddServer, false);
+  assert.deepEqual(settings.settingsRows, [
+    { key: "autoStartLocal", label: "Start or connect to the local server when the app opens", checked: false },
+    { key: "stopLocalOnClose", label: "Stop the local server when the app closes", checked: true },
+  ]);
+  assert.deepEqual(viewModel({ view: "manager", tab: "settings" }).settingsRows.map((row) => row.checked), [true, true]);
+  assert.equal(viewModel({ view: "manager" }).tab, "servers");
 });

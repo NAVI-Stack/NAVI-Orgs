@@ -1,14 +1,14 @@
 // Launcher logic for the desktop shell's local server (design B2.3). Pure of upstream imports so it is testable with fakes.
 import { execFile } from "node:child_process";
-import { readFileSync } from "node:fs";
 
 export const READY_PREFIX = "@@paperclip-desktop:ready ";
 export const FOUND_PREFIX = "@@paperclip-desktop:found ";
+/** The shell writes this line to stdin before closing it, so the server outlives the shell (decision 21). */
+export const DETACH_COMMAND = "detach";
 
 export async function runLauncher({
   findRunningServer,
   loadRunCommand,
-  describeDatabase,
   stdin,
   write,
   exit,
@@ -17,6 +17,7 @@ export async function runLauncher({
   let server = null;
   let stopRequested = false;
   let stopping = false;
+  let detached = false;
   const stop = async () => {
     if (stopping) return;
     stopping = true;
@@ -27,9 +28,21 @@ export async function runLauncher({
     }
   };
   const onStdinClosed = () => {
+    if (detached) return; // the shell asked for the server to keep running
     stopRequested = true;
     if (server) void stop();
   };
+  let pending = "";
+  stdin.setEncoding?.("utf8");
+  stdin.on("data", (chunk) => {
+    pending += String(chunk);
+    let newline;
+    while ((newline = pending.indexOf("\n")) >= 0) {
+      const line = pending.slice(0, newline).trim();
+      pending = pending.slice(newline + 1);
+      if (line === DETACH_COMMAND) detached = true;
+    }
+  });
   stdin.on("end", onStdinClosed);
   stdin.on("close", onStdinClosed);
   stdin.on("error", onStdinClosed);
@@ -51,13 +64,7 @@ export async function runLauncher({
       afterStart: async (started) => {
         server = started;
         const url = started.apiUrl.replace(/\/api\/?$/, "");
-        const database = await Promise.resolve()
-          .then(() => describeDatabase())
-          .catch((error) => {
-            write(`\n[desktop] database ownership unknown: ${error?.message ?? error}\n`);
-            return null;
-          });
-        write(`\n${READY_PREFIX}${JSON.stringify({ url, database })}\n`);
+        write(`\n${READY_PREFIX}${JSON.stringify({ url })}\n`);
         if (stopRequested) void stop();
       },
     });
@@ -87,18 +94,6 @@ export async function isPaperclipHealthy(url, { timeoutMs = 3000 } = {}) {
     return body !== null && typeof body === "object" && !Array.isArray(body) && typeof body.status === "string";
   } catch {
     return false;
-  }
-}
-
-/** First line of postmaster.pid as a positive integer, else null. */
-export function readPostmasterPid(file) {
-  try {
-    const first = readFileSync(file, "utf8").split(/\r?\n/, 1)[0].trim();
-    if (!/^\d+$/.test(first)) return null;
-    const pid = Number.parseInt(first, 10);
-    return Number.isSafeInteger(pid) && pid > 0 ? pid : null;
-  } catch {
-    return null;
   }
 }
 

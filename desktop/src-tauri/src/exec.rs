@@ -10,9 +10,23 @@ use std::sync::{Arc, OnceLock};
 use tauri::{AppHandle, Manager, WebviewWindow};
 use url::Url;
 
-use crate::flow::{AskKind, Effect, Event, Model, ShutdownPlan, Target};
+use crate::flow::{Effect, Event, Model, ShutdownPlan, Target};
 use crate::shell::Exec;
 use crate::{logger, probe};
+
+/// The bundled shell page, which `main` returns to when a server goes away.
+///
+/// Built from the Tauri protocol, never read from the webview: during `setup` the main webview
+/// still reports `about:blank`, and navigating there left the window blank (AC-10, AC-35).
+/// Windows serves the app at `http(s)://tauri.localhost/`; other platforms use `tauri://localhost/`.
+pub fn shell_page_url(https: bool) -> Url {
+    let origin = if cfg!(windows) {
+        if https { "https://tauri.localhost/" } else { "http://tauri.localhost/" }
+    } else {
+        "tauri://localhost/"
+    };
+    Url::parse(origin).expect("the shell page origin is a valid URL")
+}
 
 /// Feeds events from background work back into `Shell::dispatch`.
 pub type EventSink = Arc<dyn Fn(Event) + Send + Sync>;
@@ -22,39 +36,33 @@ pub type EventSink = Arc<dyn Fn(Event) + Send + Sync>;
 pub struct HostContext {
     pub app: AppHandle,
     pub sink: EventSink,
-    /// The main window's HWND, captured in `setup` (0 when unavailable).
-    pub main_hwnd: isize,
 }
 
-/// The seam for everything that spawns or stops processes and shows native prompts.
+/// The seam for everything that spawns or stops processes and opens windows.
 pub trait LocalHost: Send + Sync + 'static {
     /// `SpawnLocal` (immediate, under the lock). Must not block. Synchronous failures come back
     /// as events, for example `LocalFailed`; later events go through `ctx.sink`.
     fn spawn_local(&self, ctx: &HostContext) -> Vec<Event>;
 
-    /// `BeginShutdown` (immediate). Runs the plan on its own thread and ends with
-    /// `ctx.app.exit(0)`.
+    /// `BeginShutdown` (immediate). Runs the plan (stop or detach the app's own server) on its
+    /// own thread and ends with `ctx.app.exit(0)`.
     fn begin_shutdown(&self, plan: ShutdownPlan, ctx: &HostContext);
 
     /// `OpenServersWindow` (deferred). Reports `ServersWindowOpened` or `ServersWindowClosed`.
     fn open_servers_window(&self, ctx: &HostContext);
-
-    /// `AskStopOnClose` (deferred). Reports `CloseAnswer`.
-    fn ask_stop_on_close(&self, kind: AskKind, ctx: &HostContext);
 }
 
 pub struct TauriExec {
     app: AppHandle,
     main: WebviewWindow,
     shell_url: Url,
-    main_hwnd: isize,
     host: Box<dyn LocalHost>,
     sink: OnceLock<EventSink>,
 }
 
 impl TauriExec {
-    pub fn new(app: AppHandle, main: WebviewWindow, shell_url: Url, main_hwnd: isize, host: Box<dyn LocalHost>) -> Self {
-        TauriExec { app, main, shell_url, main_hwnd, host, sink: OnceLock::new() }
+    pub fn new(app: AppHandle, main: WebviewWindow, shell_url: Url, host: Box<dyn LocalHost>) -> Self {
+        TauriExec { app, main, shell_url, host, sink: OnceLock::new() }
     }
 
     /// Set once, after the `Shell` exists.
@@ -64,7 +72,7 @@ impl TauriExec {
 
     fn context(&self) -> Option<HostContext> {
         let sink = self.sink.get()?.clone();
-        Some(HostContext { app: self.app.clone(), sink, main_hwnd: self.main_hwnd })
+        Some(HostContext { app: self.app.clone(), sink })
     }
 }
 
@@ -111,8 +119,8 @@ impl Exec for TauriExec {
                     return vec![Event::LocalFailed("It stopped during startup.".to_string(), Vec::new())];
                 }
             },
-            // The history is updated by the dispatch loop.
-            Effect::Record(_) | Effect::RemoveEntry(_) => {}
+            // The history and the settings file are updated by the dispatch loop.
+            Effect::Record(_) | Effect::RemoveEntry(_) | Effect::SaveSettings(_) => {}
             Effect::FocusServersWindow => {
                 if let Some(window) = self.app.get_webview_window("servers") {
                     let _ = window.set_focus();
@@ -131,7 +139,7 @@ impl Exec for TauriExec {
                 None => self.app.exit(0),
             },
             Effect::Exit => self.app.exit(0),
-            Effect::OpenServersWindow | Effect::AskStopOnClose(_) => {
+            Effect::OpenServersWindow => {
                 logger::error("deferred effect reached run_immediate");
             }
         }
@@ -145,7 +153,6 @@ impl Exec for TauriExec {
         };
         match effect {
             Effect::OpenServersWindow => self.host.open_servers_window(&ctx),
-            Effect::AskStopOnClose(kind) => self.host.ask_stop_on_close(kind, &ctx),
             other => logger::error(format!("immediate effect reached run_deferred: {other:?}")),
         }
     }

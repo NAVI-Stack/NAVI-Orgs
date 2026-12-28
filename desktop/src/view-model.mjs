@@ -19,6 +19,10 @@ export const COPY = Object.freeze({
   connected: "Connected",
   running: "Running",
   cantReach: "Can't reach",
+  serversTab: "Servers",
+  settingsTab: "Settings",
+  autoStartLocal: "Start or connect to the local server when the app opens",
+  stopLocalOnClose: "Stop the local server when the app closes",
 });
 
 export function hostOf(url) {
@@ -39,6 +43,23 @@ function formErrorText(formError) {
   if (formError.kind === "invalid-url") return COPY.invalidUrl;
   if (formError.kind === "unreachable") return COPY.unreachableForm;
   return formError.message ?? null;
+}
+
+/**
+ * The form error text to announce: only while the form is open and the error was not dismissed
+ * by collapsing the form. Returns "" otherwise.
+ */
+export function visibleFormError({ formOpen, formError, dismissed }) {
+  return formOpen && formError && !dismissed ? formError : "";
+}
+
+/** The two switches of the Settings tab (decision 23). Missing settings count as on, the default. */
+function settingsRows(snapshot) {
+  const settings = snapshot.settings ?? {};
+  return [
+    { key: "autoStartLocal", label: COPY.autoStartLocal, checked: settings.autoStartLocal !== false },
+    { key: "stopLocalOnClose", label: COPY.stopLocalOnClose, checked: settings.stopLocalOnClose !== false },
+  ];
 }
 
 function resolveView(snapshot, windowLabel) {
@@ -161,6 +182,9 @@ export function viewModel(snapshot, windowLabel) {
     localAction: null,
     localRow: null,
     serverRows: [],
+    tab: snapshot.tab === "settings" ? "settings" : "servers",
+    tabs: [],
+    settingsRows: [],
     showAddServer: false,
     addServer: {
       label: COPY.addServer,
@@ -180,14 +204,24 @@ export function viewModel(snapshot, windowLabel) {
       return { ...base, heading: COPY.startingLocal, body: COPY.startingBody };
     case "unreachable":
       return { ...base, ...unreachable(snapshot, busy) };
-    default:
+    default: {
+      const tab = base.tab;
+      const tabs = [
+        { id: "servers", label: COPY.serversTab, selected: tab === "servers" },
+        { id: "settings", label: COPY.settingsTab, selected: tab === "settings" },
+      ];
+      if (tab === "settings") {
+        return { ...base, view: "manager", heading: COPY.settingsTab, tabs, settingsRows: settingsRows(snapshot) };
+      }
       return {
         ...base,
         view: "manager",
-        heading: "Servers",
+        heading: COPY.serversTab,
+        tabs,
         localRow: localRow(snapshot, busy),
         serverRows: serverRows(snapshot, busy),
         showAddServer: true,
       };
+    }
   }
 }

@@ -1,5 +1,5 @@
 // Shell page: renders the view model and talks to Rust through commands only (never `listen`).
-import { viewModel } from "./view-model.mjs";
+import { viewModel, visibleFormError } from "./view-model.mjs";
 
 const tauri = window.__TAURI__;
 const invoke = tauri.core.invoke;
@@ -12,7 +12,14 @@ const template = document.getElementById("offline-character");
 
 let snapshot = null;
 let formOpen = false;
+// Collapsing the form dismisses the error it showed, so reopening it shows no stale message (AC-5).
+let errorDismissed = false;
 let viewKey = null;
+
+function collapseForm() {
+  formOpen = false;
+  errorDismissed = Boolean(snapshot?.formError);
+}
 
 function el(tag, props = {}, children = []) {
   const node = document.createElement(tag);
@@ -41,6 +48,8 @@ function swallow(promise) {
 const connectTo = (target) => swallow(invoke("connect", { target }));
 const connectRemote = (url) => connectTo({ kind: "remote", url });
 const removeServer = (url) => swallow(invoke("remove_server", { url }));
+const setTab = (tab) => swallow(invoke("set_tab", { tab }));
+const setSetting = (key, value) => swallow(invoke("set_settings", { patch: { [key]: value } }));
 
 function localButton(action, focusKey) {
   if (!action) return null;
@@ -75,6 +84,7 @@ function addServerSection(model) {
   const form = el("form", { class: "shell-form", onsubmit: (event) => {
     event.preventDefault();
     if (model.addServer.submitDisabled) return;
+    errorDismissed = false;
     swallow(invoke("add_server", { input: input.value }));
   } }, [
     el("label", { for: "server-address", text: model.addServer.inputLabel }),
@@ -113,6 +123,37 @@ function localRowNode(row) {
   ]);
 }
 
+function tabBar(model) {
+  return el(
+    "div",
+    { class: "shell-tabs", role: "tablist", "aria-label": "Servers window" },
+    model.tabs.map((tab) =>
+      el("button", {
+        type: "button",
+        role: "tab",
+        text: tab.label,
+        "aria-selected": tab.selected ? "true" : "false",
+        tabIndex: tab.selected ? 0 : -1,
+        "data-focus": `tab:${tab.id}`,
+        onclick: () => setTab(tab.id),
+      }),
+    ),
+  );
+}
+
+function settingsList(model) {
+  return el(
+    "div",
+    { class: "shell-settings", role: "tabpanel" },
+    model.settingsRows.map((row) => {
+      const id = `setting-${row.key}`;
+      const input = el("input", { id, type: "checkbox", role: "switch", checked: row.checked, "data-focus": id });
+      input.addEventListener("change", () => setSetting(row.key, input.checked));
+      return el("label", { class: "shell-setting", for: id }, [input, el("span", { text: row.label })]);
+    }),
+  );
+}
+
 function build(model) {
   const nodes = [];
   if (model.showCharacter && template) nodes.push(template.content.cloneNode(true));
@@ -133,8 +174,13 @@ function build(model) {
     }
     nodes.push(localButton(model.localAction, "local"));
   } else if (model.view === "manager") {
-    nodes.push(localRowNode(model.localRow));
-    if (model.serverRows.length > 0) nodes.push(serverList(model));
+    nodes.push(tabBar(model));
+    if (model.tab === "settings") {
+      nodes.push(settingsList(model));
+    } else {
+      nodes.push(localRowNode(model.localRow));
+      if (model.serverRows.length > 0) nodes.push(serverList(model));
+    }
   }
   if (model.showAddServer) nodes.push(addServerSection(model));
   return nodes.filter(Boolean);
@@ -145,7 +191,8 @@ function render() {
   const model = viewModel(snapshot, windowLabel);
   const key = `${model.view}|${model.heading}|${snapshot.failure?.reason ?? ""}`;
   const viewChanged = key !== viewKey;
-  if (viewChanged) formOpen = false;
+  if (viewChanged) collapseForm();
+  if (!snapshot.formError) errorDismissed = false; // the next error is new
 
   const active = document.activeElement;
   const focusKey = active?.getAttribute?.("data-focus") ?? null;
@@ -159,7 +206,7 @@ function render() {
     input.value = typed;
     if (hadInputFocus) input.focus();
   }
-  status.textContent = formOpen && model.formError ? model.formError : "";
+  status.textContent = visibleFormError({ formOpen, formError: model.formError, dismissed: errorDismissed });
 
   viewKey = key;
   if (viewChanged) {
@@ -174,7 +221,7 @@ function render() {
 document.addEventListener("keydown", (event) => {
   if (event.key !== "Escape") return;
   if (formOpen) {
-    formOpen = false;
+    collapseForm();
     render();
     app.querySelector('[data-focus="add-open"]')?.focus();
   } else if (windowLabel === "servers") {

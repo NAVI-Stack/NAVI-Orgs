@@ -123,10 +123,27 @@ function localRowNode(row) {
   ]);
 }
 
+// Arrow keys, Home and End move between tabs (WAI-ARIA tabs pattern, automatic activation).
+function onTabKeydown(event, tabs) {
+  const current = tabs.findIndex((tab) => tab.selected);
+  const last = tabs.length - 1;
+  const next = { ArrowRight: current + 1, ArrowLeft: current - 1, Home: 0, End: last }[event.key];
+  if (next === undefined || tabs.length === 0) return;
+  event.preventDefault();
+  const target = tabs[(next + tabs.length) % tabs.length];
+  event.currentTarget.querySelector(`[data-focus="tab:${target.id}"]`)?.focus();
+  if (!target.selected) setTab(target.id);
+}
+
 function tabBar(model) {
   return el(
     "div",
-    { class: "shell-tabs", role: "tablist", "aria-label": "Servers window" },
+    {
+      class: "shell-tabs",
+      role: "tablist",
+      "aria-label": "Servers window",
+      onkeydown: (event) => onTabKeydown(event, model.tabs),
+    },
     model.tabs.map((tab) =>
       el("button", {
         type: "button",
@@ -209,7 +226,11 @@ function render() {
   status.textContent = visibleFormError({ formOpen, formError: model.formError, dismissed: errorDismissed });
 
   viewKey = key;
-  if (viewChanged) {
+  // Switching tabs changes the heading; keep focus in the tablist on the selected tab.
+  const selectedTab = focusKey?.startsWith("tab:") ? app.querySelector(`[data-focus="tab:${model.tab}"]`) : null;
+  if (selectedTab) {
+    selectedTab.focus();
+  } else if (viewChanged) {
     document.getElementById("shell-title")?.focus();
   } else if (focusKey && !hadInputFocus) {
     for (const node of app.querySelectorAll("[data-focus]")) {

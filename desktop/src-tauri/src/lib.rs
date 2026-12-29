@@ -99,8 +99,15 @@ pub fn run() {
                 .unwrap_or_else(|_| std::env::temp_dir().join("ing.paperclip.desktop"));
             let host = WindowsHost::new(local_server::repo_root(), log_dir);
             let exec = Arc::new(TauriExec::new(app.handle().clone(), main, shell_url, Box::new(host)));
-            let settings = SettingsFile::at(app.path().app_config_dir()?.join("settings.json"));
+            let settings_path = app.path().app_config_dir()?.join("settings.json");
+            let settings = SettingsFile::at(&settings_path);
             let shell = Arc::new(Shell::with_settings(history, settings, exec.clone()));
+            logger::info(format!(
+                "settings loaded from {} ({}): {}",
+                settings_path.display(),
+                if settings_path.is_file() { "file present" } else { "no file, defaults" },
+                shell.model().settings.summary()
+            ));
             let weak = Arc::downgrade(&shell);
             exec.set_sink(Arc::new(move |event| {
                 if let Some(shell) = weak.upgrade() {

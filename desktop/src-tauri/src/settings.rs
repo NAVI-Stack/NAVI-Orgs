@@ -39,6 +39,11 @@ pub struct SettingsPatch {
 }
 
 impl Settings {
+    /// `autoStartLocal=true, stopLocalOnClose=true`, for `desktop.log`.
+    pub fn summary(&self) -> String {
+        format!("autoStartLocal={}, stopLocalOnClose={}", self.auto_start_local, self.stop_local_on_close)
+    }
+
     pub fn apply(self, patch: SettingsPatch) -> Settings {
         Settings {
             auto_start_local: patch.auto_start_local.unwrap_or(self.auto_start_local),

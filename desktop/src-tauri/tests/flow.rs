@@ -31,6 +31,18 @@ fn launch_defaults_and_auto_start_setting() {
 }
 
 #[test]
+fn connect_local_while_starting_does_not_spawn_again() {
+    let mut m = Model::new();
+    let first = apply(&mut m, Event::ConnectLocal);
+    assert_eq!(first, vec![Effect::SpawnLocal]);
+    assert_eq!(m.local, Local::Starting);
+    assert!(apply(&mut m, Event::ConnectLocal).is_empty());
+    assert_eq!(m.local, Local::Starting);
+    let close = apply(&mut m, Event::CloseRequested);
+    assert!(close.contains(&Effect::BeginShutdown(ShutdownPlan { stop_own_server: true, detach_own_server: false })));
+}
+
+#[test]
 fn busy_and_closing_reject_without_mutation() {
     let mut m = Model::new();
     apply(&mut m, Event::ConnectRemote("https://one.example".into()));

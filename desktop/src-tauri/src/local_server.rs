@@ -173,9 +173,17 @@ pub fn graceful_deadline_with(
     }
 }
 
-/// The child's environment changes (R3-8): remove `PAPERCLIP_API_URL` (the server would report
-/// it as its own URL) and set `PAPERCLIP_OPEN_ON_LISTEN=false` (no browser tab). Everything else
-/// is inherited. Names match case-insensitively, as on Windows. Returns `(removals, overrides)`.
+/// The port the app's own local server asks for (decision 24). The server's `PORT` variable wins
+/// over the instance config's `server.port` (`server/src/config.ts`), so setting it here changes
+/// nothing upstream: Paperclip's own default (3100) stays for `pnpm dev` and the CLI. When the
+/// port is busy the server picks the next free one, and an already-running server on any port is
+/// still found through `runtime-info.json`.
+pub const LOCAL_SERVER_PORT: u16 = 3742;
+
+/// The child's environment changes: remove `PAPERCLIP_API_URL` (the server would report it as
+/// its own URL, R3-8), set `PAPERCLIP_OPEN_ON_LISTEN=false` (no browser tab, R3-8) and set
+/// `PORT=3742` (decision 24, replacing any inherited `PORT`). Everything else is inherited.
+/// Names match case-insensitively, as on Windows. Returns `(removals, overrides)`.
 pub fn child_env(parent_env: &[(String, String)]) -> (Vec<String>, Vec<(String, String)>) {
     let mut removals: Vec<String> = parent_env
         .iter()
@@ -185,7 +193,10 @@ pub fn child_env(parent_env: &[(String, String)]) -> (Vec<String>, Vec<(String, 
     if removals.is_empty() {
         removals.push("PAPERCLIP_API_URL".to_string());
     }
-    let overrides = vec![("PAPERCLIP_OPEN_ON_LISTEN".to_string(), "false".to_string())];
+    let overrides = vec![
+        ("PAPERCLIP_OPEN_ON_LISTEN".to_string(), "false".to_string()),
+        ("PORT".to_string(), LOCAL_SERVER_PORT.to_string()),
+    ];
     (removals, overrides)
 }
 

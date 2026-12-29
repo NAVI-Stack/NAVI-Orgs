@@ -40,10 +40,13 @@ The local server inherits the app's environment, so it behaves like `pnpm paperc
 
 - `PAPERCLIP_CONFIG`, `PAPERCLIP_INSTANCE_ID`: select the instance.
 - `DATABASE_URL`: use an external database instead of embedded Postgres.
-- `PORT`: preferred port (a free port is still used when it is taken).
 - `PAPERCLIP_HOME`: moves all instances.
 
-The shell overrides two variables for the server it starts: `PAPERCLIP_API_URL` is removed, and `PAPERCLIP_OPEN_ON_LISTEN` is set to `false`.
+The shell overrides three variables for the server it starts: `PAPERCLIP_API_URL` is removed, `PAPERCLIP_OPEN_ON_LISTEN` is set to `false`, and `PORT` is set to `3742`, replacing any `PORT` the app inherited.
+
+## Port
+
+The local server the app starts listens on port 3742. If 3742 is taken, the server uses the next free port, as it does for any requested port. This applies only to the server the app starts: Paperclip's own default (3100) is unchanged for `pnpm dev` and the CLI, and no file outside `desktop/` changes. A server that is already running is found through its `runtime-info.json` on whatever port it uses, so the app connects to a CLI server on 3100 as before.
 
 ## Local server on open and close
 
@@ -55,7 +58,9 @@ There is no close-time prompt. What happens on close depends on who started the 
 
 The `autoStartLocal` setting controls the launch: when the last server was the local one, the app starts or connects to it. With the setting off, the app opens on the Servers manager instead.
 
-Every process of the app's local server tree is in the job object while the app runs, and every process the shell spawns uses `CREATE_NO_WINDOW`.
+Every process of the app's local server tree is in the job object while the app runs, and every process the shell spawns uses `CREATE_NO_WINDOW`. With the default settings the app exits only after the launcher has exited and the job is empty; the job also kills any survivor when the app's process ends. Only the `stopLocalOnClose` setting off releases the job so the tree survives.
+
+`desktop.log` records `settings loaded from <path> (...): ...` at start, `settings changed: ...` on each change, and a `closing: ...` line on close that names the `stopLocalOnClose` value the close followed. Check it first when a server tree is still running after the app closed.
 
 The launcher's stdout and stderr go straight to `local-server.log` (no pipes), so a server that outlives the app never writes to a dead pipe. The app follows the file to see the ready line.
 

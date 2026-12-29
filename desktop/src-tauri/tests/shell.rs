@@ -1,9 +1,10 @@
 use std::sync::{Arc, Mutex};
 
-use paperclip_desktop_lib::flow::{Effect, Event, Model, Rejection, Tab};
+use paperclip_desktop_lib::flow::{Effect, Event, Model, Rejection, ShutdownPlan, Tab};
 use paperclip_desktop_lib::history::History;
-use paperclip_desktop_lib::settings::{SettingsFile, SettingsPatch};
-use paperclip_desktop_lib::shell::{snapshot_for, Exec, Shell};
+use paperclip_desktop_lib::host::describe_plan;
+use paperclip_desktop_lib::settings::{Settings, SettingsFile, SettingsPatch};
+use paperclip_desktop_lib::shell::{snapshot_for, CommandError, Exec, Shell};
 use tempfile::tempdir;
 
 struct FakeExec { deferred: Arc<Mutex<Vec<Effect>>> }
@@ -14,7 +15,23 @@ impl Exec for FakeExec {
     fn run_deferred(&self, effect: Effect) { self.deferred.lock().unwrap().push(effect); }
 }
 
+struct RecordingExec { immediate: Arc<Mutex<Vec<Effect>>> }
+impl Exec for RecordingExec {
+    fn run_immediate(&self, effect: Effect, _model: &Model) -> Vec<Event> {
+        self.immediate.lock().unwrap().push(effect);
+        Vec::new()
+    }
+
+    fn run_deferred(&self, _effect: Effect) {}
+}
+
 fn exec() -> Arc<FakeExec> { Arc::new(FakeExec { deferred: Arc::new(Mutex::new(Vec::new())) }) }
+
+#[test]
+fn rejection_maps_to_the_ipc_error_kind() {
+    assert_eq!(CommandError::from(Rejection::Busy).kind, "busy");
+    assert_eq!(CommandError::from(Rejection::Closing).kind, "closing");
+}
 
 #[test]
 fn dispatch_handles_followups_and_versions() {
@@ -59,4 +76,44 @@ fn persisted_settings_load_save_and_snapshot() {
     assert_eq!(shell.snapshot("servers").unwrap().settings, saved);
     shell.dispatch(Event::SetTab(Tab::Settings)).unwrap();
     assert_eq!(shell.snapshot("servers").unwrap().tab, "settings");
+}
+
+fn shell_close_effects(settings: Settings, starting: bool) -> Vec<Effect> {
+    let dir = tempdir().unwrap();
+    let settings_path = dir.path().join("settings.json");
+    let settings_file = SettingsFile::at(&settings_path);
+    if settings != Settings::default() {
+        settings_file.save(&settings);
+    }
+    let immediate = Arc::new(Mutex::new(Vec::new()));
+    let shell = Shell::with_settings(
+        History::in_memory(),
+        settings_file,
+        Arc::new(RecordingExec { immediate: immediate.clone() }),
+    );
+    shell.dispatch(Event::ConnectLocal).unwrap();
+    if !starting {
+        shell.dispatch(Event::LocalReady { url: "http://127.0.0.1:3742".into() }).unwrap();
+    }
+    shell.dispatch(Event::CloseRequested).unwrap();
+    let effects = immediate.lock().unwrap().clone();
+    effects
+}
+
+#[test]
+fn default_settings_produce_a_stop_plan_through_the_shell() {
+    let expected = Effect::BeginShutdown(ShutdownPlan { stop_own_server: true, detach_own_server: false });
+    for starting in [true, false] {
+        assert!(shell_close_effects(Settings::default(), starting).contains(&expected));
+    }
+    let detached = Effect::BeginShutdown(ShutdownPlan { stop_own_server: false, detach_own_server: true });
+    assert!(shell_close_effects(Settings { auto_start_local: true, stop_local_on_close: false }, true).contains(&detached));
+}
+
+#[test]
+fn describe_plan_names_setting_and_defaults_have_expected_summary() {
+    assert!(describe_plan(ShutdownPlan { stop_own_server: true, detach_own_server: false }).contains("stopLocalOnClose is on"));
+    assert!(describe_plan(ShutdownPlan { stop_own_server: false, detach_own_server: true }).contains("stopLocalOnClose is off"));
+    assert!(describe_plan(ShutdownPlan::default()).contains("no local server"));
+    assert_eq!(Settings::default().summary(), "autoStartLocal=true, stopLocalOnClose=true");
 }

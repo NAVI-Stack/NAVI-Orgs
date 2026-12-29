@@ -93,7 +93,10 @@ impl Shell {
                             history.remove(origin);
                             model.servers = history.remotes();
                         }
-                        Effect::SaveSettings(settings) => settings_file.save(settings),
+                        Effect::SaveSettings(settings) => {
+                            settings_file.save(settings);
+                            logger::info(format!("settings changed: {}", settings.summary()));
+                        }
                         _ => {}
                     }
                     if effect.is_deferred() {

@@ -138,7 +138,10 @@ impl Exec for TauriExec {
                 Some(ctx) => self.host.begin_shutdown(plan, &ctx),
                 None => self.app.exit(0),
             },
-            Effect::Exit => self.app.exit(0),
+            Effect::Exit => {
+                logger::info("closing: no local server of the app to stop; exiting");
+                self.app.exit(0);
+            }
             Effect::OpenServersWindow => {
                 logger::error("deferred effect reached run_immediate");
             }

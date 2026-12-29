@@ -6,3 +6,23 @@ patches/*.patch whitespace=-space-before-tab
 # activation (server/src/services/plugin-database.ts). Keep them LF in every
 # checkout so core.autocrlf=true (Windows) cannot change those hashes.
 *.sql text eol=lf
+
+# These generated/pinned runner files are compared byte-for-byte (SHA-256
+# digest or exact string match) by `pnpm --filter @paperclipai/paperclip-runner
+# build:typescript`'s `--check` prechecks (scripts/generate-acpx-profiles.mjs,
+# scripts/acpx-release-attestations.mjs, scripts/generate-acpx-sidecar-contract.mjs,
+# scripts/generate-protocol-schema-module.mjs, scripts/generate-runtime-context-contract.mjs,
+# scripts/generate-provider-failure-contract.mjs, scripts/generate-antigravity-models.mjs).
+# With core.autocrlf=true (Windows), the working tree would check out as CRLF
+# and no longer match the checked-in digest/content, so `pnpm dev` could not
+# get past that build step. Keep them LF in every checkout, same as *.sql above.
+packages/paperclip-runner/src/providers/grok/launcher.cjs text eol=lf
+packages/paperclip-runner/src/drivers/acpx/generated-profiles.ts text eol=lf
+packages/paperclip-runner/src/drivers/acpx/generated-sidecar-contract.ts text eol=lf
+packages/paperclip-runner/src/protocol/generated/*.ts text eol=lf
+packages/paperclip-runner/src/contracts/generated-runtime-context-contract.ts text eol=lf
+packages/paperclip-runner/src/contracts/provider-failure.generated.ts text eol=lf
+packages/paperclip-runner/runner/crates/runner-core/src/generated_acpx_profiles.rs text eol=lf
+packages/paperclip-runner/runner/crates/runner-core/src/generated_acpx_sidecar_contract.rs text eol=lf
+packages/shared/src/antigravity-models.generated.ts text eol=lf
+packages/shared/src/provider-failure.generated.ts text eol=lf
